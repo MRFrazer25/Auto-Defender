@@ -85,7 +85,7 @@ The demo database (`demo/demo_config.db`) is pre-populated and included in the r
 ## Step-by-Step Setup (Non-Technical Friendly)
 
 1. **Install the prerequisites**
-   - [Python 3.10+](https://www.python.org/downloads/)
+   - [Python 3.11+](https://www.python.org/downloads/)
    - [Git](https://git-scm.com/downloads)
    - [Suricata IDS](https://docs.suricata.io/en/latest/install.html) (follow the installer for your platform or use `docs/SURICATA_SETUP.md`)
    - [Ollama](https://ollama.ai/download) for local AI models
@@ -502,7 +502,7 @@ The suite covers detection, rule safety, log tailing (rotation and partial lines
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - Ollama (optional, for AI explanations; any model)
 - Suricata log files (JSON format - eve.json)
 
