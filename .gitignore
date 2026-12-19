@@ -60,3 +60,8 @@ suricata_rules/*.rules.backup.*
 
 # Snyk Security Extension - AI Rules (auto-generated)
 .cursor/rules/snyk_rules.mdc
+
+# Claude Code (personal files)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
