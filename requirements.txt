@@ -3,8 +3,8 @@ rich==15.0.0
 ollama==0.6.5
 watchdog==7.1.1
 python-dateutil==4.0.0
-streamlit==1.68.0
-plotly==7.2.0
+streamlit==1.69.0
+plotly==7.3.0
 pandas==3.1.2
 httpx==0.29.0
 geoip2==5.4.0
