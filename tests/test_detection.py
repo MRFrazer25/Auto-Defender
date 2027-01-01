@@ -1,11 +1,14 @@
 """Parser and detector behavior on realistic Suricata events."""
 
 import errno
+import gzip
+import io
 import json
 import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from rich.console import Console
 
 from autodefender.action_engine import ActionEngine
 from autodefender.config import Config
@@ -622,3 +625,85 @@ def test_own_machines_outgoing_connections_are_not_a_high_scan(src, dest, severi
     det = ThreatDetector(Config())
     found = [det.detect(event(src, 40000 + i, i * 0.5, dest_ip=dest, tcp={"tcp_flags_ts": "02"})) for i in range(100)]
     assert [t.severity for t in found if t and t.event_type == "port_scan"][-1] == severity
+
+
+def test_a_flood_from_one_source_does_not_slow_detection_down(monkeypatch):
+    """Counts the table entries looked at, which grew with the square of the number of events."""
+    looked_at = 0
+    real_trim, real_count = ThreatDetector._not_older, ThreatDetector._around
+
+    def counted(real):
+        def wrapper(entries, *args):
+            nonlocal looked_at
+            looked_at += len(entries)
+            return real(entries, *args)
+        return staticmethod(wrapper)
+
+    monkeypatch.setattr(ThreatDetector, "_not_older", counted(real_trim))
+    monkeypatch.setattr(ThreatDetector, "_around", counted(real_count))
+    det = ThreatDetector(Config())
+    found = [det.detect(event("203.0.113.5", 80, i * 0.002, flow_id=i)) for i in range(4000)]
+    assert [t.event_type for t in found if t] == ["unusual_traffic"]
+    assert looked_at < 4000 * 20
+
+
+def test_a_steady_low_rate_is_not_a_burst():
+    """Old connections may stay in the table for a while, but never count."""
+    det = ThreatDetector(Config())
+    found = [det.detect(event("203.0.113.5", 80, i * 0.2, flow_id=i)) for i in range(1000)]
+    assert not any(found)
+    assert len(det.ip_activity["203.0.113.5"]["connections"]) <= 110
+
+
+def test_an_absurd_timestamp_is_not_parsed(monkeypatch):
+    from autodefender import parser as parser_module
+
+    monkeypatch.setattr(parser_module.date_parser, "parse", lambda text: pytest.fail("parsed"))
+    assert parser.extract_event_data({"timestamp": "1." * 200_000})["timestamp"] is None
+
+
+@pytest.mark.parametrize("content, threats, unread", [
+    (lambda text: text.encode(), 3, 0),
+    (lambda text: text.encode("utf-8-sig"), 3, 0),
+    (lambda text: text.encode("utf-16"), 3, 0),  # PowerShell's >
+    (lambda text: gzip.compress(text.encode()), 0, None),
+    (lambda text: b"[" + text.encode().replace(b"\n", b",") + b"{}]", 0, 1),
+    (lambda text: text.encode() + b'{"timestamp": "2026', 3, 1),
+    (lambda text: text.replace("ET POLICY test", "\\ud800", 1).encode(), 2, 1),
+])
+def test_a_log_that_was_not_fully_read_is_not_reported_as_clean(tmp_path, monkeypatch, content, threats, unread):
+    import main
+    line = json.dumps({"event_type": "alert", "src_ip": "203.0.113.%d", "dest_ip": "10.0.0.5", "timestamp": "%s",
+                       "direction": "to_server", "alert": {"signature": "ET POLICY test", "severity": 1}})
+    log = tmp_path / "eve.json"
+    log.write_bytes(content("".join(line % (i, T0.isoformat()) + "\n" for i in range(3))))
+    config = Config()
+    config.db_path = str(tmp_path / "a.db")
+    config.ollama_endpoint = "http://127.0.0.1:9"
+    monkeypatch.setattr(main, "console", Console(file=io.StringIO(), width=300))
+    main.analyze_mode(config, [str(log)])
+    shown = main.console.file.getvalue()
+    assert f"Threats Detected: {threats}" in shown
+    assert ("not fully analyzed" in shown) is (unread != 0)
+    assert "No threats were found in the analyzed paths" not in shown
+    if unread is not None:
+        assert f"Not Read: {unread} " in shown
+    assert ("Files Analyzed: 1" in shown) is (threats > 0)
+
+
+@pytest.mark.parametrize("entry", [
+    "x", None, {"name": "a", "steps": ["LOG"]}, {"steps": [{"type": []}]}, {"conditions": {"keywords": [1]}}])
+def test_a_malformed_playbook_does_not_remove_the_other_actions(tmp_path, monkeypatch, entry):
+    path = tmp_path / "playbooks.json"
+    path.write_text(json.dumps([entry, {"name": "good", "steps": [{"type": "LOG", "description": "note"}]}]))
+    monkeypatch.setenv("AUTODEFENDER_PLAYBOOKS", str(path))
+    threat = ThreatDetector(Config()).detect(
+        event("203.0.113.5", 80, 0, "alert", direction="to_server", alert={"signature": "ET TEST", "severity": 1}))
+    actions = ActionEngine(Config()).recommend_actions(threat)
+    assert actions[0].action_type == "SURICATA_DROP_RULE"
+    assert actions[-1].description == "[good] note"
+
+
+def test_threat_descriptions_have_no_terminal_control_codes():
+    threat = ThreatDetector(Config()).detect(alert("203.0.113.5", 0, 1, "x\x1b[2J\x9b8m y"))
+    assert threat.description == "Suricata Alert: x [2J 8m y (Category: misc)"

@@ -1,9 +1,14 @@
-"""Helpers for showing untrusted text (log data, AI output) in Streamlit."""
+"""Helpers for showing untrusted text (log data, AI output) in Streamlit and the terminal."""
 
 import re
 
 # Characters that Streamlit's Markdown renderer treats as formatting
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~$:])")
+
+
+def plain(value) -> str:
+    """Replace control characters, which could clear or repaint the operator's terminal."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
 
 
 def md_escape(value) -> str:

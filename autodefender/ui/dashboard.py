@@ -14,6 +14,7 @@ from rich.table import Table
 from rich.text import Text
 from autodefender.database import Database
 from autodefender.models import Threat, Action, DetectionStats
+from autodefender.utils.display import plain
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +44,11 @@ class ThreatPanel:
             time_str = threat.timestamp.strftime("%H:%M:%S")
             severity_style = self.SEVERITY_COLORS.get(threat.severity, 'white')
             
-            desc = threat.description
+            desc = plain(threat.description)
             if len(desc) > 50:
                 desc = desc[:47] + "..."
             
-            source_ip = threat.source_ip or "N/A"
+            source_ip = plain(threat.source_ip or "N/A")
             if len(source_ip) > 16:
                 source_ip = source_ip[:13] + "..."
             
@@ -100,7 +101,7 @@ class StatsPanel:
         if stats.top_sources:
             content.append("Top Sources:\n", style="bold")
             for ip, count in stats.top_sources[:5]:
-                content.append(f"  {ip}: {count}\n", style="dim")
+                content.append(f"  {plain(ip)}: {count}\n", style="dim")
         
         return Panel(
             content,
@@ -200,7 +201,8 @@ class Dashboard:
                 content.append(f" [{action.status}]\n", style="yellow")
                 
                 # Description (truncated)
-                desc = action.description[:80] + "..." if len(action.description) > 80 else action.description
+                desc = plain(action.description)
+                desc = desc[:80] + "..." if len(desc) > 80 else desc
                 content.append(f"   {desc}\n", style="dim")
                 
                 # Timestamp

@@ -43,6 +43,7 @@ class HistoricalAnalyzer:
         self.analyzed_files = 0
         self.incomplete_files: List[str] = []
         self.events_processed = 0
+        self.unread_events = 0  # Lines that couldn't be read, or events that couldn't be analyzed
         self.threats_detected = 0
     
     def analyze_file(self, file_path: str, generate_explanations: bool = True) -> List[Threat]:
@@ -60,6 +61,8 @@ class HistoricalAnalyzer:
         
         logger.info(f"Analyzing file: {file_path}")
         threats = []
+        unread = 0
+        processed_before, errors_before = self.events_processed, self.parser.error_count
         
         try:
             for event in self.parser.parse_file(file_path):
@@ -78,6 +81,7 @@ class HistoricalAnalyzer:
                 except Exception as e:
                     # A malformed event must not hide the rest of the log
                     logger.error(f"Skipping an event in {file_path} that could not be analyzed: {e}")
+                    unread += 1
                     continue
                 threat.id = threat_id
                 threats.append(threat)
@@ -92,7 +96,14 @@ class HistoricalAnalyzer:
                     action.threat_id = threat_id
                     self.database.add_action(action)
             
-            self.analyzed_files += 1
+            unread += self.parser.error_count - errors_before
+            if unread:
+                logger.warning(f"{unread} line(s) or event(s) in {file_path} could not be read. "
+                               "A log needs one JSON event per line.")
+                self.unread_events += unread
+                self.incomplete_files.append(file_path)
+            if self.events_processed > processed_before or not unread:
+                self.analyzed_files += 1
             logger.info(f"Completed analysis of {file_path}: {len(threats)} threats detected")
         
         except Exception as e:
@@ -178,6 +189,7 @@ class HistoricalAnalyzer:
         report = {
             'files_analyzed': self.analyzed_files,
             'events_processed': self.events_processed,
+            'unread_events': self.unread_events,
             'threats_detected': self.threats_detected,
             'parser_stats': parser_stats,
             'threat_statistics': stats,
@@ -205,6 +217,7 @@ Analysis Summary
 ================
 Files Analyzed: {report['files_analyzed']}
 Events Processed: {report['events_processed']}
+Lines Or Events Not Read: {report['unread_events']}
 Threats Detected: {report['threats_detected']}
 
 Threat Breakdown:

@@ -497,7 +497,8 @@ class AIExplainer:
                 # Validate basic rule structure
                 if self._validate_ai_rule(rule, threat):
                     logger.info(f"AI generated Suricata rule for threat {threat.id}")
-                    return rule
+                    # In the form it will be written in, so a reviewer sees the same text
+                    return build_drop_rule(*parse_drop_rule(rule))
                 else:
                     logger.warning("AI-generated rule failed validation, using fallback")
                     return self._fallback_suricata_rule(threat)

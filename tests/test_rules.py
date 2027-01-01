@@ -618,3 +618,57 @@ def test_an_automatic_rule_that_cannot_be_written_does_not_stay_in_processing(tm
         assert rules and set(rules) == {"FAILED"}
     finally:
         monitor.stop()
+
+
+@pytest.mark.parametrize("text", ["probe sid:4294967295 seen", "probe (sid:9999999) seen"])
+def test_sid_text_in_a_message_does_not_change_the_numbering(manager, text):
+    assert manager.add_custom_rule(build_drop_rule("203.0.113.1", text))
+    assert manager.add_custom_rule(build_drop_rule("203.0.113.2", "next"))
+    assert [b["sid"] for b in manager.list_blocks()] == [9000001, 9000002]
+
+
+@pytest.mark.parametrize("sid, expected", [(9000050, 9000051), (4294967290, 9000001), (20, 9000001)])
+def test_sids_of_rules_added_by_hand_are_not_reused(manager, sid, expected):
+    manager.custom_rules_file.write_text(
+        f'alert tcp any any -> any any (msg:"a \\"sid:9000099"; sid: {sid}; rev:1;)\n', encoding="utf-8")
+    assert manager.add_custom_rule(build_drop_rule("203.0.113.2", "next"))
+    assert manager.find_block("203.0.113.2")["sid"] == expected
+
+
+def test_no_rule_is_written_without_a_free_sid(manager):
+    last = build_drop_rule("203.0.113.1", "old", 9999999) + "\n"
+    manager.custom_rules_file.write_text(last, encoding="utf-8")
+    assert not manager.add_custom_rule(build_drop_rule("203.0.113.2", "next"))
+    assert manager.custom_rules_file.read_text(encoding="utf-8") == last
+
+
+def test_a_rule_suricata_cannot_load_does_not_stop_a_new_one(manager):
+    """Older versions could write a SID above Suricata's limit; approving the block again must work."""
+    manager.custom_rules_file.write_text(build_drop_rule("203.0.113.1", "old", 4294967296) + "\n", encoding="utf-8")
+    for _ in range(2):
+        assert manager.add_custom_rule(build_drop_rule("203.0.113.1", "again"))
+        assert [b["sid"] for b in manager.list_blocks()] == [4294967296, 9000001]
+    assert manager.unblock_ip("203.0.113.1") and manager.list_blocks() == []
+
+
+@pytest.mark.parametrize("ip", ["2001:db8::bad%sid:4294967290;,!any#", "2001:db8::1%eth0"])
+def test_an_address_with_a_zone_is_never_blocked(manager, ip):
+    rule = f'drop ip {ip} any -> any any (msg:"x"; sid:9000001; rev:1;)'
+    assert parse_drop_rule(rule) is None and not manager.add_custom_rule(rule)
+    with pytest.raises(ValueError):
+        build_drop_rule(ip, "x")
+    assert manager.custom_rules_file.read_text(encoding="utf-8") == ""
+
+
+def test_whitelisting_an_address_with_its_zone_protects_it(manager):
+    manager.ip_manager.add_whitelist("fe80::1%12")
+    assert manager.ip_manager.get_whitelist() == ["192.0.2.7", "fe80::1"]
+    assert not manager.add_custom_rule(build_drop_rule("fe80::1", "x"))
+
+
+def test_approval_prompt_drops_terminal_control_codes():
+    hostile = "x\x1b[2J\x1b]0;owned\x07\x9b8m\nProposed Rule: harmless"
+    action = Action(1, "SURICATA_DROP_RULE", f"drop {hostile}", "RECOMMENDED", T0)
+    shown = ApprovalHandler(Console(file=io.StringIO()))._build_prompt_message(action, hostile)
+    assert not any(code in shown for code in "\x1b\x07\x9b")
+    assert "\nProposed Rule: harmless" not in shown

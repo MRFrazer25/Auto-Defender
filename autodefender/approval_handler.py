@@ -6,6 +6,7 @@ Handles user approval workflows, especially for Suricata rule generation.
 import logging
 from typing import Optional, Callable
 from autodefender.models import Action
+from autodefender.utils.display import plain
 from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
@@ -106,17 +107,17 @@ class ApprovalHandler:
         """Build approval prompt message."""
         lines = []
         
-        # Action info (descriptions come from log data, so escape Rich markup)
+        # Action info (descriptions come from log data, so escape Rich markup and drop control codes)
         lines.append(f"[bold]Action Type:[/bold] {escape(action.action_type)}")
         if action.action_type == 'SURICATA_DROP_RULE':
             lines.append("[bold]Proposed Rule:[/bold]")
-            lines.append(f"[green]{escape(action.description)}[/green]")
+            lines.append(f"[green]{escape(plain(action.description))}[/green]")
         else:
-            lines.append(f"[bold]Description:[/bold] {escape(action.description)}")
+            lines.append(f"[bold]Description:[/bold] {escape(plain(action.description))}")
 
         # Threat context
         if threat_description:
-            lines.append(f"\n[bold]Threat:[/bold] {escape(threat_description)}")
+            lines.append(f"\n[bold]Threat:[/bold] {escape(plain(threat_description))}")
         
         # Timestamp
         lines.append(f"\n[dim]Requested at: {action.timestamp.strftime('%Y-%m-%d %H:%M:%S')}[/dim]")

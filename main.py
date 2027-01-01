@@ -34,6 +34,7 @@ from autodefender.ip_manager import IPListError, IPManager, normalize_ip
 from autodefender.monitor import RealTimeMonitor
 from autodefender.suricata_manager import SuricataManager, unblock_trusted
 from autodefender.ui.dashboard import Dashboard
+from autodefender.utils.display import plain
 
 # Configure logging (can be overridden via --debug flag)
 logging.basicConfig(
@@ -279,12 +280,13 @@ def analyze_mode(config: Config, file_paths: list,
             sys.exit(1)
     
     if analyzer.incomplete_files:
-        console.print("[red]Warning:[/red] These files were only partly analyzed, so threats may be missing "
+        console.print("[red]Warning:[/red] These files were not fully analyzed, so threats may be missing "
                       f"(see the log for why): {escape(', '.join(analyzer.incomplete_files))}")
     
     # Filters, AI explanations, and exports only ever use threats from these paths
     if not all_threats:
-        console.print("[yellow]No threats were found in the analyzed paths.[/yellow] "
+        where = "the lines that could be read" if analyzer.incomplete_files else "the analyzed paths"
+        console.print(f"[yellow]No threats were found in {where}.[/yellow] "
                       "Nothing to filter or export; earlier threats in the database are not included.")
     
     # Apply filters
@@ -332,7 +334,7 @@ def analyze_mode(config: Config, file_paths: list,
                     filtered_threats[i] = updated
     
     # Generate and display report (this run only; never older database rows)
-    summary = analyzer.get_summary(filtered_threats)
+    summary = "\n".join(plain(line) for line in analyzer.get_summary(filtered_threats).split("\n"))
     
     console.print()
     console.print(Panel(escape(summary), title="[bold]Analysis Report[/bold]", border_style="green"))
@@ -387,7 +389,7 @@ def both_mode(config: Config, monitor_path: str, analyze_paths: list,
                     elif path.is_file():
                         analyzer.analyze_file(str(path), generate_explanations=True)
                 if analyzer.incomplete_files:
-                    console.print("[red]Warning:[/red] These files were only partly analyzed, so threats may be missing: "
+                    console.print("[red]Warning:[/red] These files were not fully analyzed, so threats may be missing: "
                                   f"{escape(', '.join(analyzer.incomplete_files))}")
                 console.print("[green][OK][/green] Historical analysis complete")
             except Exception as e:

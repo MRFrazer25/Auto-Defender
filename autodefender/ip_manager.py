@@ -27,11 +27,14 @@ UNREADABLE = ("The IP lists file is damaged or can't be read ({reason}). Until i
 
 
 def normalize_ip(ip: Optional[str]) -> Optional[str]:
-    """Return the canonical form of an IPv4/IPv6 address, or None if invalid."""
+    """Return the canonical form of an IPv4/IPv6 address, or None if invalid.
+
+    An IPv6 zone (fe80::1%eth0, as ipconfig prints it) is left out: logs and rules never have one.
+    """
     if not ip:
         return None
     try:
-        return str(ipaddress.ip_address(str(ip).strip()))
+        return str(ipaddress.ip_address(str(ip).strip())).partition('%')[0]
     except ValueError:
         return None
 
