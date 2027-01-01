@@ -11,9 +11,11 @@ import streamlit as st
 
 from autodefender.database import Database
 from streamlit_pages.session_config import (
+    DEMO_LOG,
     record,
     config_from_session,
     monitoring_status,
+    public_demo,
     start_monitoring,
     stop_monitoring,
 )
@@ -55,17 +57,20 @@ def show() -> None:
     db = Database(config.db_path)
 
     status = monitoring_status()
+    demo = public_demo()
     col1, col2, col3 = st.columns([2, 1, 1])
 
     with col1:
         log_path = st.text_area(
             "Suricata log path(s), one per line",
-            value=st.session_state.get("log_path", config.DEFAULT_SURICATA_LOG_PATH),
+            value=str(DEMO_LOG) if demo else st.session_state.get("log_path", config.DEFAULT_SURICATA_LOG_PATH),
             height=68,
             help="Path to the Suricata eve.json log file.",
             placeholder="Example: /var/log/suricata/eve.json",
-            disabled=status is not None,
+            disabled=status is not None or demo,
         )
+        if demo:
+            log_path = str(DEMO_LOG)  # Visitors can't open other files on the server
         read_from_start = st.checkbox(
             "Process existing entries in the log, not just new ones",
             value=False,
@@ -131,13 +136,12 @@ def show() -> None:
     st.subheader("Current metrics")
     threats = db.get_threats(limit=int(st.session_state.get("max_displayed_threats", 1000)))
 
-    severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    for threat in threats:
-        if threat.severity in severity_counts:
-            severity_counts[threat.severity] += 1
+    # Totals cover the whole database, not just the rows loaded for the timeline
+    stats = db.get_stats()
+    severity_counts = stats.by_severity
 
     metric_cols = st.columns(5)
-    metric_cols[0].metric("Total threats", len(threats))
+    metric_cols[0].metric("Total threats", stats.total_threats)
     metric_cols[1].metric("Critical", severity_counts["CRITICAL"])
     metric_cols[2].metric("High", severity_counts["HIGH"])
     metric_cols[3].metric("Medium", severity_counts["MEDIUM"])
@@ -239,7 +243,11 @@ def show() -> None:
             placeholder="Example: 192.168.1.10 or SSH scan",
         )
 
-    filtered_threats = apply_threat_filters(threats, severity_filter, search_query, limit)
+    # Ask the database, so newer threats that don't match can't push these out
+    candidates = db.search_threats(
+        limit=limit, severities=severity_filter, text=search_query, include_analysis=False
+    )
+    filtered_threats = apply_threat_filters(candidates, severity_filter, search_query, limit)
 
     if filtered_threats:
         threat_rows = []
@@ -279,11 +287,16 @@ def show() -> None:
         st.dataframe(table_df, use_container_width=True, height=400)
 
         st.markdown("### Threat details")
+        threat_ids = [row["ID"] for row in threat_rows]
+        # New threats change the list, which would otherwise reset the choice while someone reads it
+        chosen = st.session_state.get("dashboard_threat")
         selected_id = st.selectbox(
             "Threat identifier",
-            [row["ID"] for row in threat_rows],
+            threat_ids,
+            index=threat_ids.index(chosen) if chosen in threat_ids else 0,
             format_func=lambda value: f"Threat {value}",
         )
+        st.session_state.dashboard_threat = selected_id
 
         if selected_id:
             threat = db.get_threat(selected_id)

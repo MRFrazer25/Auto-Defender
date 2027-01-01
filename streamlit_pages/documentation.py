@@ -7,7 +7,7 @@ SECTIONS = {
 ### Quick start guide
 
 1. **Install prerequisites**: Suricata, Ollama, and the Python dependencies (`pip install -r requirements.txt`).
-2. **Launch the web console**: `streamlit run streamlit_app.py`. It opens with no password. Set `AUTODEFENDER_UI_PASSWORD` (12+ characters) first if this copy should require sign-in.
+2. **Launch the web console**: `streamlit run streamlit_app.py`. Set `AUTODEFENDER_UI_PASSWORD` (12+ characters) first to use your own logs. Without it the console is open and only shows the built-in demo.
 3. **Complete the Setup page**: log path(s), database path, and (optionally) your Ollama endpoint and model. Or click **Load demo configuration**.
 4. **Start monitoring**: on the Dashboard, click **Start monitoring**.
 5. **Investigate**: use Incidents and Threat Analysis, then approve or reject actions in Action Management.
@@ -48,12 +48,15 @@ SECTIONS = {
 - `BLOCK_IP`, `RATE_LIMIT`, and `TERMINATE` are manual steps: mark them done after you apply them in your firewall.
 - **Active blocks** lists every drop rule AutoDefender wrote. You can unblock an IP there, and reload
   Suricata's rules if `suricatasc` is installed.
+- `RELOAD_NEEDED` means the rule is in the file but the automatic reload failed, so it isn't blocking yet.
+  Use the reload button, or approve it again.
 - Batch buttons approve or reject many actions at once.
 """,
     "IP management": """
 ### IP management
 
-- **Whitelist** trusted IPs: detection ignores them and they are never blocked.
+- **Whitelist** trusted IPs: detection ignores them and they are never blocked. An existing drop rule is removed
+  (with dry-run mode on, or rule management off, you are told that it is still there).
   Edits apply to a running monitor without restarting it.
 - **Blacklist** known malicious IPs: their traffic raises HIGH alerts (it is not blocked automatically).
 - Import or export IP lists in bulk, and add IPs straight from the IP analysis table.
@@ -101,7 +104,7 @@ SECTIONS = {
 ### Security best practices
 
 - Keep the console on localhost, or put it behind a reverse proxy with HTTPS if others need it.
-- For a console other people can reach, set a long, unique `AUTODEFENDER_UI_PASSWORD`. Leave it unset for an open demo, which turns off uploads, edits, data clearing, webhooks, and custom AI endpoints, and keeps rule changes as dry runs.
+- For a console other people can reach, set a long, unique `AUTODEFENDER_UI_PASSWORD`. Leave it unset for an open demo, which only uses the built-in demo data and turns off uploads, edits, data clearing, webhooks, and custom AI endpoints, and keeps rule changes as dry runs.
 - Behind your own reverse proxy, set `AUTODEFENDER_TRUST_PROXY=1` so failed sign-ins lock out the real client address instead of the proxy's.
   Lockout is per client (5 failures / 5 minutes); a global backoff slows mass guessing
   without locking the real operator out.

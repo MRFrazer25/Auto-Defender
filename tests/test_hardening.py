@@ -5,6 +5,8 @@ import socket
 import threading
 from datetime import datetime, timezone
 
+import pytest
+
 from autodefender.approval_handler import ApprovalHandler
 from autodefender.config import Config
 from autodefender.database import Database
@@ -191,3 +193,26 @@ def test_minimal_event_drops_browsing_data():
     kept = minimal_event(event)
     assert kept == {"timestamp": "t", "event_type": "alert", "src_ip": "203.0.113.9", "dest_port": 80,
                     "proto": "TCP", "alert": {"signature": "ET TEST", "severity": 1}}
+
+
+def test_a_missing_config_file_stops_the_program(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        Config(str(tmp_path / "confg.ini"))
+    (tmp_path / "config.ini").write_text("[suricata]\ndry_run = true\n")
+    assert Config(str(tmp_path / "config.ini")).SURICATA_DRY_RUN
+
+
+def test_the_temporary_ip_list_is_private_from_the_start(tmp_path, monkeypatch):
+    from autodefender import ip_manager
+    lists = ip_manager.IPManager(str(tmp_path / "ips.json"))
+    lists.add_whitelist("192.0.2.7")
+    real_open, modes = ip_manager.os.open, []
+
+    def recording_open(path, flags, mode=0o777, **kwargs):
+        if str(path).endswith(".tmp"):
+            modes.append(mode)
+        return real_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(ip_manager.os, "open", recording_open)
+    lists.add_whitelist("192.0.2.8")
+    assert modes == [0o600] and lists.get_whitelist() == ["192.0.2.7", "192.0.2.8"]

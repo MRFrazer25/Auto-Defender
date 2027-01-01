@@ -9,20 +9,24 @@ Operations:
 - Health monitoring
 """
 
+import copy
 import ipaddress
 import json
 import logging
 import shutil
 import re
 import os
-import time
 import subprocess  # nosec B404 - only runs suricatasc with fixed arguments
 import threading
-from contextlib import contextmanager
+import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any, Tuple
+from typing import Callable, Optional, Dict, Any, Tuple
 from autodefender.config import Config
+from autodefender.ip_manager import IPListError
+from autodefender.parser import to_utc
+from autodefender.utils.file_lock import exclusive_lock
 
 logger = logging.getLogger(__name__)
 
@@ -33,41 +37,8 @@ DROP_RULE_PATTERN = re.compile(
 )
 
 MSG_MAX_LENGTH = 150
-# How long a rules writer waits for another one to finish on Windows
+# How long a rules writer waits for another one to finish
 LOCK_TIMEOUT_SECONDS = 120
-
-
-def _acquire_file_lock(handle):
-    """Block until this handle holds an exclusive lock on the lock file."""
-    if os.name == "nt":
-        import msvcrt
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"0")
-            handle.flush()
-        handle.seek(0)
-        # LK_LOCK gives up after about 10 seconds, so keep trying while another writer holds it
-        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
-        while True:
-            try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise
-    else:
-        import fcntl
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-
-
-def _release_file_lock(handle):
-    if os.name == "nt":
-        import msvcrt
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def sanitize_rule_msg(text: str) -> str:
@@ -116,6 +87,12 @@ def parse_drop_rule(rule: str) -> Optional[Tuple[str, str]]:
     return ip, match["msg"]
 
 
+def rule_matches_source(rule: str, source_ip: Optional[str]) -> bool:
+    """True if the rule is a valid drop rule for exactly this address."""
+    parsed = parse_drop_rule(rule)
+    return bool(parsed) and parsed[0] == normalize_block_ip(source_ip)
+
+
 class SuricataManager:
     """Manages Suricata rule files and configuration."""
     
@@ -149,7 +126,7 @@ class SuricataManager:
         # Health monitoring
         self._last_health_check: Optional[datetime] = None
         self._health_status: Dict[str, Any] = {}
-        self._rules_modified_since_check = False
+        self._rules_modified_since_reload = False
     
     def _initialize_rules_directory(self):
         """Initialize rules directory and custom rules file."""
@@ -186,19 +163,14 @@ class SuricataManager:
     @contextmanager
     def _exclusive_rules_access(self):
         """Cross-process file lock plus per-instance thread lock around rule writes."""
-        lock_path = self.custom_rules_file.with_name(self.custom_rules_file.name + ".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_path, "a+b")
-        try:
-            _acquire_file_lock(handle)
-            with self._write_lock:
-                yield
-        finally:
-            try:
-                _release_file_lock(handle)
-            finally:
-                handle.close()
+        self.custom_rules_file.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_lock(self.custom_rules_file, LOCK_TIMEOUT_SECONDS), self._write_lock:
+            yield
     
+    def _ip_lists_held(self):
+        """Keep the IP lists from changing. Always taken after the rules lock, never before it."""
+        return self.ip_manager.locked() if self.ip_manager else nullcontext()
+
     def is_safe_path(self, path: Path) -> bool:
         """
         Check if path is safe to modify (within app directory).
@@ -261,14 +233,24 @@ class SuricataManager:
     
     def add_custom_rule(self, rule: str) -> bool:
         """
-        Add a custom Suricata rule.
+        Add a custom Suricata rule, then reload Suricata's rules if that is turned on.
         
         Args:
             rule: Complete Suricata rule string
             
         Returns:
-            True if successful, False otherwise
+            True if the rule is in the file (or was accepted in dry-run mode), False otherwise.
+            applied_status() says whether it is in force.
         """
+        if not self._write_rule(rule):
+            return False
+        # Also when the IP was already blocked: an earlier reload may have failed
+        if self.reload_pending() and not getattr(self.config, 'SURICATA_DRY_RUN', False):
+            self._maybe_reload()
+        return True
+
+    def _write_rule(self, rule: str) -> bool:
+        """Check a rule and put it in the rules file."""
         if not hasattr(self.config, 'SURICATA_ENABLED') or not self.config.SURICATA_ENABLED:
             logger.warning("Suricata integration is disabled")
             return False
@@ -281,8 +263,9 @@ class SuricataManager:
             return False
         ip, msg = parsed
 
-        if self.ip_manager and self.ip_manager.is_whitelisted(ip):
-            logger.error(f"Refusing to block whitelisted IP {ip}")
+        problem = self.blocking_problem()
+        if problem:
+            logger.error(f"Refusing to block {ip}: {problem}")
             return False
 
         # Validate path safety
@@ -290,50 +273,111 @@ class SuricataManager:
             logger.error(f"Unsafe path: {self.custom_rules_file}")
             return False
 
-        with self._exclusive_rules_access():
-            # Re-read the file under the lock so another process's SID is never reused
-            self._load_existing_sids()
-            # One rule per IP: approving the same block twice is a no-op
-            existing = self.find_block(ip)
-            if existing:
-                logger.info(f"{ip} is already blocked (sid {existing['sid']})")
-                return True
+        try:
+            with self._exclusive_rules_access(), self._ip_lists_held():
+                # Checked under the lock, so an address trusted a moment ago is never blocked
+                if self.ip_manager and ip in self.ip_manager.whitelist:
+                    logger.error(f"Refusing to block whitelisted IP {ip}")
+                    return False
 
-            # Rebuild the rule ourselves so the SID is unique and the text is canonical
-            sid = self.next_sid
-            final_rule = build_drop_rule(ip, msg, sid)
+                # Re-read the file under the lock so another process's SID is never reused
+                self._load_existing_sids()
+                # One rule per IP: approving the same block again only renews its time
+                existing = self.find_block(ip)
+                if existing:
+                    logger.info(f"{ip} is already blocked (sid {existing['sid']})")
+                    return self._renew_block(existing)
 
-            # Check dry-run mode
-            if hasattr(self.config, 'SURICATA_DRY_RUN') and self.config.SURICATA_DRY_RUN:
-                logger.info(f"[DRY RUN] Would add rule: {final_rule}")
-                return True
+                # Rebuild the rule ourselves so the SID is unique and the text is canonical
+                sid = self.next_sid
+                final_rule = build_drop_rule(ip, msg, sid)
 
-            try:
-                # Create backup first, keeping only the most recent ones
-                self.backup_rules_file()
-                self.cleanup_old_backups()
+                # Check dry-run mode
+                if hasattr(self.config, 'SURICATA_DRY_RUN') and self.config.SURICATA_DRY_RUN:
+                    logger.info(f"[DRY RUN] Would add rule: {final_rule}")
+                    return True
 
-                with open(self.custom_rules_file, 'a', encoding='utf-8') as f:
-                    f.write(final_rule + '\n')
+                try:
+                    # Create backup first, keeping only the most recent ones
+                    self.backup_rules_file()
+                    self.cleanup_old_backups()
 
-                self.next_sid += 1
-                hours = float(getattr(self.config, 'BLOCK_DURATION_HOURS', 0) or 0)
-                now = datetime.now(timezone.utc)
-                blocks = self._load_blocks()
-                blocks[str(sid)] = {
-                    "ip": ip,
-                    "created": now.isoformat(),
-                    "expires": (now + timedelta(hours=hours)).isoformat() if hours > 0 else None,
-                }
-                self._save_blocks(blocks)
-                logger.info(f"Added custom Suricata rule blocking {ip}")
-                self._rules_modified_since_check = True
-            except Exception as e:
-                logger.error(f"Error adding custom rule: {e}")
-                return False
+                    # Record the expiry first: a rule without a record would never expire
+                    blocks = self._read_blocks()
+                    blocks[str(sid)] = self._new_record(ip)
+                    self._save_blocks(blocks)
 
-        self._maybe_reload()
+                    # A file edited by hand may not end with a line break; don't join two rules
+                    current = self.custom_rules_file.read_bytes() if self.custom_rules_file.exists() else b''
+                    separator = '\n' if current and not current.endswith(b'\n') else ''
+                    self._note_rules_changed()
+                    with open(self.custom_rules_file, 'a', encoding='utf-8') as f:
+                        f.write(separator + final_rule + '\n')
+
+                    self.next_sid += 1
+                    logger.info(f"Added custom Suricata rule blocking {ip}")
+                except Exception as e:
+                    logger.error(f"Error adding custom rule: {e}")
+                    return False
+        except IPListError as e:
+            logger.error(f"Refusing to block {ip}: {e}")
+            return False
         return True
+
+    def _new_record(self, ip: str) -> dict:
+        """Tracking record for a block that starts now."""
+        hours = float(getattr(self.config, 'BLOCK_DURATION_HOURS', 0) or 0)
+        now = datetime.now(timezone.utc)
+        return {
+            "ip": ip,
+            "created": now.isoformat(),
+            "expires": (now + timedelta(hours=hours)).isoformat() if hours > 0 else None,
+        }
+
+    def _renew_block(self, block: dict) -> bool:
+        """Give an existing block the full duration again, never less time than it has left."""
+        if getattr(self.config, 'SURICATA_DRY_RUN', False):
+            return True
+        if not block["expires"] and not block["damaged"]:
+            return True  # Already permanent
+        record = self._new_record(block["ip"])
+        if block["expires"] and record["expires"]:
+            old, new = (to_utc(datetime.fromisoformat(r["expires"])) for r in (block, record))
+            if old >= new:
+                return True
+        try:
+            blocks = self._read_blocks()
+            blocks[str(block["sid"])] = record
+            self._save_blocks(blocks)
+        except (OSError, ValueError) as e:
+            logger.error(f"Could not renew the block for {block['ip']}: {e}")
+            return False
+        return True
+
+    def blocking_problem(self) -> Optional[str]:
+        """Why no IP can be blocked safely right now, or None. Approvals wait until it is fixed."""
+        problem = None
+        try:
+            with self._ip_lists_held():
+                pass
+        except IPListError as e:
+            problem = str(e)
+        if not problem and not getattr(self.config, 'SURICATA_DRY_RUN', False):
+            try:
+                self._read_blocks()
+            except (OSError, ValueError):
+                problem = (f"The block expiry records ({self.blocks_file.name}) are damaged or can't be read. "
+                           "New blocks wait until the file is repaired.")
+        return problem
+
+    def applied_status(self) -> str:
+        """Status for an action whose rule was accepted.
+
+        A dry run changed nothing, and a failed automatic reload means the rule isn't in force yet.
+        """
+        if getattr(self.config, 'SURICATA_DRY_RUN', False):
+            return "DRY_RUN"
+        return "RELOAD_NEEDED" if self.reload_failed() else "EXECUTED"
 
     # ---- Active blocks, unblocking, and expiry ----
 
@@ -342,12 +386,37 @@ class SuricataManager:
         """Sidecar file recording when each AutoDefender rule was added and when it expires."""
         return self.rules_dir / "autodefender_blocks.json"
 
-    def _load_blocks(self) -> Dict[str, dict]:
+    def _read_blocks(self) -> Dict[str, dict]:
+        """Read the tracking file. Raises if it exists but can't be read, so callers don't replace it."""
         try:
             data = json.loads(self.blocks_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{self.blocks_file} is not a JSON object")
+        return data
+
+    def _load_blocks(self) -> Dict[str, dict]:
+        try:
+            return self._read_blocks()
+        except (OSError, ValueError) as e:
+            logger.error(f"Could not read block expiry records: {e}")
+            return {}
+
+    @staticmethod
+    def _is_valid_record(info, ip: str) -> bool:
+        """True if a tracking record is for this IP and says when its block ends (None = permanent)."""
+        if not isinstance(info, dict) or 'expires' not in info:
+            return False
+        if info.get('ip') is not None and normalize_block_ip(info['ip']) != ip:
+            return False  # Left over from another rule with the same SID, e.g. after restoring a backup
+        try:
+            for value in (info.get('created'), info['expires']):
+                if value is not None:
+                    datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     def _save_blocks(self, blocks: Dict[str, dict]):
         temp = self.blocks_file.with_suffix(".json.tmp")
@@ -359,82 +428,125 @@ class SuricataManager:
 
         Each entry has sid, ip, msg, created, and expires (None = permanent).
         Rules added before block tracking existed show created/expires as None.
+        damaged is True if the rule's own record is unusable, so it won't expire by itself.
         """
         if not hasattr(self, 'custom_rules_file') or not self.custom_rules_file.exists():
             return []
         blocks = self._load_blocks()
         result = []
         for line in self.custom_rules_file.read_text(encoding="utf-8").splitlines():
-            parsed = parse_drop_rule(line)
-            sid_match = re.search(r'sid:(\d+);', line)
-            if not parsed or not sid_match:
-                continue
-            info = blocks.get(sid_match.group(1), {})
-            result.append({
-                "sid": int(sid_match.group(1)),
-                "ip": parsed[0],
-                "msg": parsed[1],
-                "created": info.get("created"),
-                "expires": info.get("expires"),
-            })
+            block = self._parse_block(line, blocks)
+            if block:
+                result.append(block)
         return result
+
+    def _parse_block(self, line: str, blocks: Dict[str, dict]) -> Optional[dict]:
+        """Describe one line of the rules file, or None if it isn't a rule AutoDefender wrote."""
+        parsed = parse_drop_rule(line)
+        sid_match = re.search(r'sid:(\d+);', line)
+        if not parsed or not sid_match:
+            return None
+        info = blocks.get(sid_match.group(1), {"expires": None})
+        damaged = not self._is_valid_record(info, parsed[0])
+        if damaged:
+            info = {}
+        return {
+            "sid": int(sid_match.group(1)),
+            "ip": parsed[0],
+            "msg": parsed[1],
+            "created": info.get("created"),
+            "expires": info.get("expires"),
+            "damaged": damaged,
+        }
 
     def find_block(self, ip: str) -> Optional[dict]:
         """Return the active block for an IP, if any."""
         ip = normalize_block_ip(ip)
         return next((b for b in self.list_blocks() if b["ip"] == ip), None)
 
-    def remove_blocks(self, sids) -> int:
-        """Remove AutoDefender drop rules by SID. Returns how many rules were removed."""
-        sids = {int(s) for s in sids}
-        if not sids or not hasattr(self, 'custom_rules_file'):
+    def _remove_blocks(self, should_remove: Callable[[dict], bool]) -> int:
+        """Remove the AutoDefender drop rules that should_remove picks. Returns how many were removed.
+
+        It decides under the lock, from the file as it is now: another process may have
+        removed a rule since the caller looked and given its SID to a different IP.
+        """
+        if not self.list_blocks():
             return 0
         with self._exclusive_rules_access():
-            if getattr(self.config, 'SURICATA_DRY_RUN', False):
-                logger.info(f"[DRY RUN] Would remove rules with SIDs {sorted(sids)}")
-                return 0
-            lines = self.custom_rules_file.read_text(encoding="utf-8").splitlines()
-            kept, removed = [], 0
-            for line in lines:
-                sid_match = re.search(r'sid:(\d+);', line)
+            blocks = self._load_blocks()
+            kept, removed = [], []
+            for line in self.custom_rules_file.read_text(encoding="utf-8").splitlines():
                 # Only ever remove rules in AutoDefender's own canonical format
-                if parse_drop_rule(line) and sid_match and int(sid_match.group(1)) in sids:
-                    removed += 1
-                    continue
-                kept.append(line)
+                block = self._parse_block(line, blocks)
+                if block and should_remove(block):
+                    removed.append(block)
+                else:
+                    kept.append(line)
             if not removed:
+                return 0
+            if getattr(self.config, 'SURICATA_DRY_RUN', False):
+                logger.info(f"[DRY RUN] Would remove the rules for {', '.join(b['ip'] for b in removed)}")
                 return 0
             self.backup_rules_file()
             self.cleanup_old_backups()
             temp = self.custom_rules_file.with_suffix(".rules.tmp")
             temp.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+            self._note_rules_changed()
             os.replace(temp, self.custom_rules_file)
-            blocks = self._load_blocks()
-            for sid in sids:
-                blocks.pop(str(sid), None)
-            self._save_blocks(blocks)
-            self._rules_modified_since_check = True
-            logger.info(f"Removed {removed} drop rule(s)")
+            try:
+                blocks = self._read_blocks()
+                for block in removed:
+                    blocks.pop(str(block["sid"]), None)
+                self._save_blocks(blocks)
+            except (OSError, ValueError) as e:
+                # The rules are already gone; leftover records are harmless
+                logger.error(f"Could not update block expiry records: {e}")
+            logger.info(f"Removed {len(removed)} drop rule(s)")
         self._maybe_reload()
-        return removed
+        return len(removed)
 
     def unblock_ip(self, ip: str) -> bool:
         """Remove the drop rule for an IP. Returns True if a rule was removed."""
-        block = self.find_block(ip)
-        return bool(block) and self.remove_blocks([block["sid"]]) > 0
+        ip = normalize_block_ip(ip)
+        return self._remove_blocks(lambda block: block["ip"] == ip) > 0
 
     def expire_blocks(self, now: Optional[datetime] = None) -> int:
         """Remove blocks whose expiry time has passed. Returns how many were removed."""
         now = now or datetime.now(timezone.utc)
-        expired = [
-            b["sid"] for b in self.list_blocks()
-            if b["expires"] and datetime.fromisoformat(b["expires"]) <= now
-        ]
-        if expired:
-            logger.info(f"Expiring {len(expired)} block(s)")
-        return self.remove_blocks(expired) if expired else 0
+
+        def expired(block: dict) -> bool:
+            return bool(block["expires"]) and to_utc(datetime.fromisoformat(block["expires"])) <= now
+
+        if not any(expired(b) for b in self.list_blocks()):
+            return 0
+        return self._remove_blocks(expired)
 
     # ---- Reloading Suricata ----
+
+    @property
+    def reload_marker(self) -> Path:
+        """Exists from a rule change until Suricata confirms a reload, so a restart or another process knows."""
+        return self.rules_dir / "autodefender_reload_pending"
+
+    def _read_marker(self) -> Optional[str]:
+        try:
+            return self.reload_marker.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+
+    def _note_rules_changed(self):
+        # A new value each time, so a reload that started earlier can't clear a later change
+        self.reload_marker.write_text(uuid.uuid4().hex, encoding="utf-8")
+        self._rules_modified_since_reload = True
+
+    def reload_pending(self) -> bool:
+        """True if the rules file changed and no reload has been confirmed since."""
+        return hasattr(self, 'rules_dir') and self.reload_marker.exists()
+
+    def reload_failed(self) -> bool:
+        """True if rules are reloaded automatically but Suricata has not confirmed the last change."""
+        return (self.config.SURICATA_AUTO_RELOAD and not self.config.SURICATA_DRY_RUN
+                and self.reload_pending())
 
     @staticmethod
     def suricatasc_available() -> bool:
@@ -450,6 +562,7 @@ class SuricataManager:
         socket_path = getattr(self.config, 'SURICATA_SOCKET', '')
         if socket_path:
             command.append(socket_path)
+        pending = self._read_marker()
         try:
             # Fixed argument list, no shell
             result = subprocess.run(command, capture_output=True, text=True, timeout=60)  # nosec B603
@@ -457,7 +570,14 @@ class SuricataManager:
             return False, f"Could not run suricatasc: {e}"
         output = (result.stdout + result.stderr).strip()
         if result.returncode == 0 and '"OK"' in output.replace("'", '"'):
-            self._rules_modified_since_check = False
+            self._rules_modified_since_reload = False
+            if pending is not None:
+                try:
+                    with self._exclusive_rules_access():
+                        if self._read_marker() == pending:
+                            self.reload_marker.unlink()
+                except OSError as e:
+                    logger.warning(f"Could not record the reload: {e}")
             return True, "Suricata reloaded its rules."
         return False, f"Suricata did not confirm the reload: {output[:300]}"
 
@@ -609,7 +729,6 @@ class SuricataManager:
             issues.append(f"Health check failed: {e}")
         
         self._health_status = health
-        self._rules_modified_since_check = False
         return health
     
     def get_health_status(self) -> Dict[str, Any]:
@@ -626,7 +745,36 @@ class SuricataManager:
         Check if Suricata needs restart for rules to take effect.
         
         Returns:
-            True if rules have been modified since last check
+            True if rules changed and Suricata has not confirmed a reload since
         """
-        return self._rules_modified_since_check
+        return self.reload_pending() if self.config.SURICATA_AUTO_RELOAD else self._rules_modified_since_reload
 
+
+def unblock_trusted(config: Config, ip: str) -> Tuple[bool, str]:
+    """Remove the drop rule for an IP that was just whitelisted, or say why it is still there.
+
+    Returns (removed, message). The message is empty if the IP wasn't blocked.
+    """
+    if not (Path(config.SURICATA_RULES_DIR) / "autodefender_custom.rules").exists():
+        return False, ""  # Don't create a rules folder just to look
+    enabled = config.SURICATA_ENABLED
+    config = copy.copy(config)
+    config.SURICATA_ENABLED = True
+    config.SURICATA_DRY_RUN = config.SURICATA_DRY_RUN or not enabled
+    manager = SuricataManager(config)
+    try:
+        if not manager.find_block(ip):
+            return False, ""
+        if manager.unblock_ip(ip):
+            reload_note = " Reload Suricata's rules for this to take effect." if manager.needs_restart() else ""
+            return True, f"{ip} was blocked, so its drop rule was removed.{reload_note}"
+    except (OSError, ValueError) as e:
+        logger.error(f"Could not remove the drop rule for {ip}: {e}")
+    if not enabled:
+        reason = "Suricata rule management is off"
+    elif config.SURICATA_DRY_RUN:
+        reason = "dry-run mode is on"
+    else:
+        reason = "the rule could not be removed"
+    return False, (f"{ip} is still blocked by a drop rule in {manager.custom_rules_file}, because {reason}. "
+                   "Unblock it in Action Management, or delete the rule, then reload Suricata's rules.")

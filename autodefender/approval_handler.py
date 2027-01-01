@@ -80,8 +80,8 @@ class ApprovalHandler:
             # Handle response
             if approved:
                 self.console.print("[green][OK][/green] Action approved")
-                if self.approval_callback:
-                    self.approval_callback(action)
+                if self.approval_callback and self.approval_callback(action) is False:
+                    self.console.print("[red][X][/red] The rule was not applied. Check the log for the reason.")
                 return True
             else:
                 self.console.print("[red][X][/red] Action rejected")
@@ -153,8 +153,9 @@ class ApprovalHandler:
                     # Approve all
                     self.console.print("[green][OK][/green] Approving all actions...")
                     for action in actions:
-                        if self.approval_callback:
-                            self.approval_callback(action)
+                        if self.approval_callback and self.approval_callback(action) is False:
+                            self.console.print(
+                                f"[red][X][/red] Action {action.id} was not applied. Check the log for the reason.")
                         if action.id:
                             results[action.id] = True
                     return results

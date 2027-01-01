@@ -85,6 +85,39 @@ def test_audit_chain_detects_tampering():
     assert audit.verify() == (False, 2)
 
 
+def test_audit_entries_from_another_process_cannot_slip_in_between(monkeypatch):
+    """The CLI and the web console can write at the same moment; only the database links them."""
+    audit.record("cli", "first")
+    real_hash, blocked = audit._entry_hash, []
+
+    def other_process_writes():
+        """Append a valid entry over a separate connection, giving up at once if the database is locked."""
+        conn = sqlite3.connect(audit.audit_db_path(), timeout=0)
+        try:
+            prev = conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()[0]
+            entry = ("2026-01-01T00:00:00.000000+00:00", "console", "other", "{}", prev)
+            conn.execute("INSERT INTO audit_log (timestamp, username, action, details, prev_hash, hash) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (*entry, real_hash(*entry)))
+            conn.commit()
+            return True
+        except sqlite3.OperationalError:
+            return False
+        finally:
+            conn.close()
+
+    def hash_while_another_writes(*args):
+        blocked.append(not other_process_writes())
+        return real_hash(*args)
+
+    assert other_process_writes()  # Control: between entries, another process can write
+    monkeypatch.setattr(audit, "_entry_hash", hash_while_another_writes)
+    audit.record("cli", "second")
+    monkeypatch.setattr(audit, "_entry_hash", real_hash)
+    assert audit.verify() == (True, None)
+    assert blocked == [True]
+    assert [e["action"] for e in audit.entries()] == ["second", "other", "first"]
+
+
 def test_geoip_is_offline_and_optional(monkeypatch):
     geoip.get_ip_context.cache_clear()
     assert not geoip.geoip_enabled()

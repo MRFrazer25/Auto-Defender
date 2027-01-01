@@ -17,6 +17,9 @@ from autodefender.models import Threat, Action, DetectionStats
 
 logger = logging.getLogger(__name__)
 
+# Compares moments, not text: older rows can have another UTC offset or none (then they are UTC)
+NEWEST_FIRST = " ORDER BY julianday(timestamp) DESC, timestamp DESC"
+
 
 def _locked(method):
     """Run a Database method while holding the connection lock.
@@ -29,6 +32,12 @@ def _locked(method):
         with self._lock:
             return method(self, *args, **kwargs)
     return wrapper
+
+
+def _utc_text(value) -> str:
+    """Timestamp as fixed-width UTC text, so comparing text compares moments."""
+    value = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return to_utc(value).isoformat(timespec="microseconds")
 
 
 class Database:
@@ -44,6 +53,7 @@ class Database:
             # Threat data includes IP addresses; keep it readable by this user only
             os.chmod(db_path, 0o600)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("utc_text", 1, _utc_text, deterministic=True)
         self._create_tables()
     
     def _create_tables(self):
@@ -153,7 +163,8 @@ class Database:
     def get_threats(self, limit: int = 100, severity: Optional[str] = None,
                    start_time: Optional[datetime] = None,
                    end_time: Optional[datetime] = None,
-                   source_ip: Optional[str] = None) -> List[Threat]:
+                   source_ip: Optional[str] = None,
+                   severities: Optional[List[str]] = None) -> List[Threat]:
         """Get threats with optional filtering."""
         cursor = self.conn.cursor()
         query = "SELECT * FROM threats WHERE 1=1"
@@ -163,23 +174,68 @@ class Database:
             query += " AND severity = ?"
             params.append(severity)
 
+        if severities:
+            query += f" AND severity IN ({','.join('?' * len(severities))})"
+            params.extend(severities)
+
         if source_ip:
             query += " AND source_ip = ?"
             params.append(source_ip)
         
         if start_time:
-            query += " AND timestamp >= ?"
-            params.append(start_time.isoformat())
+            query += " AND utc_text(timestamp) >= ?"
+            params.append(_utc_text(start_time))
         
         if end_time:
-            query += " AND timestamp <= ?"
-            params.append(end_time.isoformat())
+            query += " AND utc_text(timestamp) <= ?"
+            params.append(_utc_text(end_time))
         
-        query += " ORDER BY timestamp DESC LIMIT ?"
+        query += NEWEST_FIRST + " LIMIT ?"
         params.append(limit)
         
         cursor.execute(query, params)
         return [self._row_to_threat(row) for row in cursor.fetchall()]
+
+    @_locked
+    def search_threats(self, limit: int = 100, severities: Optional[List[str]] = None, text: str = "",
+                       source_ip: str = "", dest_ip: str = "", has_ai_explanation: Optional[bool] = None,
+                       start_time: Optional[datetime] = None, end_time: Optional[datetime] = None,
+                       include_analysis: bool = True) -> List[Threat]:
+        """Newest threats matching every filter given.
+
+        Matches like ThreatFilter, but inside the query, so a large database isn't loaded to search it.
+        Without include_analysis, text is only looked for in the description and source IP.
+        """
+        # SQLite's own LIKE only ignores case for ASCII letters, and has wildcards
+        self.conn.create_function("contains_text", 2, lambda value, part: bool(value) and part in value.lower(),
+                                  deterministic=True)
+
+        query = "SELECT * FROM threats WHERE 1=1"
+        params: list = []
+        if severities:
+            query += f" AND severity IN ({','.join('?' * len(severities))})"
+            params.extend(severities)
+        if source_ip:
+            query += " AND instr(source_ip, ?) > 0"
+            params.append(source_ip)
+        if dest_ip:
+            query += " AND instr(dest_ip, ?) > 0"
+            params.append(dest_ip)
+        if has_ai_explanation is not None:
+            query += f" AND COALESCE(ai_explanation, '') {'!=' if has_ai_explanation else '='} ''"
+        if start_time:
+            query += " AND utc_text(timestamp) >= ?"
+            params.append(_utc_text(start_time))
+        if end_time:
+            query += " AND utc_text(timestamp) <= ?"
+            params.append(_utc_text(end_time))
+        if text:
+            columns = ("description", "source_ip") + (("ai_explanation", "event_type") if include_analysis else ())
+            query += " AND (" + " OR ".join(f"contains_text({column}, ?)" for column in columns) + ")"
+            params.extend([text.lower()] * len(columns))
+        query += NEWEST_FIRST + " LIMIT ?"
+        params.append(limit)
+        return [self._row_to_threat(row) for row in self.conn.execute(query, params).fetchall()]
 
     @_locked
     def count_threats_by_source(self, source_ips: Optional[List[str]] = None) -> dict:
@@ -255,7 +311,8 @@ class Database:
     
     @_locked
     def get_actions(self, threat_id: Optional[int] = None,
-                   status: Optional[str] = None, limit: int = 100) -> List[Action]:
+                   status: Optional[str] = None, limit: int = 100,
+                   statuses: Optional[List[str]] = None) -> List[Action]:
         """Get actions with optional filtering."""
         cursor = self.conn.cursor()
         query = "SELECT * FROM actions WHERE 1=1"
@@ -269,12 +326,22 @@ class Database:
             query += " AND status = ?"
             params.append(status)
         
+        if statuses:
+            query += f" AND status IN ({','.join('?' * len(statuses))})"
+            params.extend(statuses)
+        
         query += " ORDER BY timestamp DESC LIMIT ?"
         params.append(limit)
         
         cursor.execute(query, params)
         return [self._row_to_action(row) for row in cursor.fetchall()]
     
+    @_locked
+    def count_actions_by_status(self) -> dict:
+        """Return COUNT(*) per action status over the whole table."""
+        rows = self.conn.execute("SELECT status, COUNT(*) AS n FROM actions GROUP BY status").fetchall()
+        return {row["status"]: row["n"] for row in rows}
+
     @_locked
     def transition_action(self, action_id: int, from_status: str, to_status: str,
                           executed_at: Optional[datetime] = None) -> bool:

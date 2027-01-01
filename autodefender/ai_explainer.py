@@ -181,7 +181,8 @@ class AIExplainer:
         
         try:
             explanation = self._generate_explanation(threat)
-            if explanation:
+            # Built-in text isn't cached, so the AI is asked again once it is available
+            if explanation and explanation != self._fallback_explanation(threat):
                 if len(self.cache) >= MAX_CACHE_ENTRIES:
                     self.cache.pop(next(iter(self.cache)))
                 self.cache[cache_key] = explanation
@@ -386,7 +387,7 @@ class AIExplainer:
         alert = (threat.raw_event or {}).get("alert")
         signature_id = alert.get("signature_id") if isinstance(alert, dict) else None
         description_hash = hashlib.sha256(str(threat.description).encode()).hexdigest()[:16]
-        return (f"{threat.event_type}:{threat.severity}:{threat.source_ip}:{threat.dest_port}:"
+        return (f"{threat.event_type}:{threat.severity}:{threat.source_ip}:{threat.dest_ip}:{threat.dest_port}:"
                 f"{signature_id}:{description_hash}")
 
     def suggest_suricata_rule(self, threat: Threat) -> Optional[str]:

@@ -10,7 +10,13 @@ from autodefender.config import Config
 from autodefender.database import Database
 from autodefender.utils.geoip import geoip_enabled
 from autodefender.utils.path_utils import sanitize_path
-from streamlit_pages.session_config import DEMO_LOCKED, config_from_session, public_demo, record
+from streamlit_pages.session_config import (
+    DEMO_LOCKED,
+    config_from_session,
+    demo_database,
+    public_demo,
+    record,
+)
 from streamlit_pages.setup import is_valid_model_name, is_valid_service_url
 
 logger = logging.getLogger(__name__)
@@ -90,7 +96,8 @@ def show() -> None:
         st.subheader("AI and Ollama configuration")
         endpoint = st.text_input(
             "Ollama endpoint URL",
-            value=config.ollama_endpoint or "",
+            # Even a disabled field sends its value to the browser
+            value="" if public_demo() else config.ollama_endpoint or "",
             placeholder="Example: http://127.0.0.1:11434",
             disabled=public_demo(),
             help=DEMO_LOCKED if public_demo() else None,
@@ -134,7 +141,7 @@ def show() -> None:
                 else:
                     st.session_state.ollama_endpoint = endpoint.strip()
                     st.session_state.ollama_model = model.strip()
-                    record("settings_saved", {"section": "ai", "endpoint": endpoint.strip(), "model": model.strip()})
+                    record("settings_saved", {"section": "ai", "endpoint": "" if public_demo() else endpoint.strip(), "model": model.strip()})
                     st.success("AI settings saved for this session.")
 
     with tabs[2]:
@@ -147,9 +154,10 @@ def show() -> None:
         enable_suricata = st.checkbox("Enable Suricata rule management", value=config.SURICATA_ENABLED)
         rules_dir = st.text_input(
             "Rules directory",
-            value=st.session_state.get("suricata_rules_dir", defaults.SURICATA_RULES_DIR),
+            value=config.SURICATA_RULES_DIR if public_demo()
+            else st.session_state.get("suricata_rules_dir", defaults.SURICATA_RULES_DIR),
             placeholder="Example: ./suricata_rules",
-            disabled=not enable_suricata,
+            disabled=not enable_suricata or public_demo(),
         )
         dry_run = st.checkbox(
             "Dry-run mode (log proposed rules without writing them)",
@@ -179,6 +187,8 @@ def show() -> None:
             help="Rules are still limited to blocking one non-whitelisted source IP.",
         )
 
+        if public_demo():
+            rules_dir = config.SURICATA_RULES_DIR
         if enable_suricata:
             try:
                 rules_path = Path(sanitize_path(rules_dir))
@@ -236,6 +246,7 @@ auto_approve = false
 dry_run = true
 block_hours = 0
 auto_reload = false
+home_net =
 
 [ollama]
 endpoint = http://localhost:11434
@@ -260,6 +271,9 @@ alert_cooldown_seconds = 600
             "- `AUTODEFENDER_BLOCK_HOURS` (default block duration, 0 = permanent)\n"
             "- `AUTODEFENDER_AUDIT_DB` (audit log location, default audit.db)\n"
             "- `AUTODEFENDER_IP_LISTS` (whitelist/blacklist file, default ip_lists.json)\n"
+            "- `AUTODEFENDER_PLAYBOOKS` (where edited playbooks are saved, default playbooks/playbooks.json)\n"
+            "- `AUTODEFENDER_HOME_NET` (your own public addresses or networks, comma-separated; "
+            "without it they can be proposed for blocking)\n"
             "- `AUTODEFENDER_UPLOAD_DIR`, `AUTODEFENDER_DEMO_DB` (uploads folder and demo working copy)\n"
             "- `SURICATA_AUTO_RELOAD`, `SURICATA_SOCKET` (reload rules with suricatasc)\n"
             "- `OLLAMA_ENDPOINT`, `OLLAMA_MODEL`, `WEBHOOK_URL`\n"
@@ -283,11 +297,13 @@ def show_database_tab(db_path: str) -> None:
         stats = db.get_stats()
         stat_col1, stat_col2 = st.columns(2)
         stat_col1.metric("Threat records", stats.total_threats)
-        stat_col2.metric("Action records", len(db.get_actions(limit=100000)))
+        stat_col2.metric("Action records", sum(db.count_actions_by_status().values()))
 
         st.markdown("#### Backup")
         st.caption("Downloads a copy of the database. It contains IP addresses, so store it securely.")
-        if st.button("Prepare backup download"):
+        # Without a password anyone can open this page, so only the made-up demo data can be downloaded
+        locked = public_demo() and path.resolve() != demo_database().resolve()
+        if st.button("Prepare backup download", disabled=locked, help=DEMO_LOCKED if locked else None):
             record("database_backup_downloaded", {"db": db_path})
             st.download_button(
                 "Download backup",

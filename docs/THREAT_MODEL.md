@@ -15,7 +15,7 @@ On Linux/macOS the databases and CLI exports are created readable by the current
 
 ## Who can do what
 
-- **Web console**: anyone who can open the page when no password is set (the public demo). In that mode uploads, playbook and IP list edits, data deletion, webhooks, and custom Ollama endpoints are turned off and rule changes are dry runs, so a visitor can't change shared state or aim the server at other hosts. When `AUTODEFENDER_UI_PASSWORD` is set, only someone who knows it. There are no user accounts or sign-up pages. A local install listens on localhost only.
+- **Web console**: anyone who can open the page when no password is set (the public demo). In that mode uploads, playbook and IP list edits, data deletion, webhooks, custom Ollama endpoints, and Suricata reloads are turned off, and rule changes are dry runs, so a visitor can't block anything or aim the server at other hosts. The console then only opens the built-in demo log and its own demo copies of the database, rules, IP lists, and audit log, which all visitors share. The demo configuration loaded after signing in uses a separate copy, so threats added there never reach visitors. Visitors can read the built-in playbooks but not change them, and don't see the ones saved at `AUTODEFENDER_PLAYBOOKS`. Without that setting the Playbook Editor changes the built-in file itself, which visitors can then read. Set a password to use your own files. When `AUTODEFENDER_UI_PASSWORD` is set, only someone who knows it. There are no user accounts or sign-up pages. A local install listens on localhost only.
 - **CLI**: anyone who can run commands on the machine (same trust as the files themselves).
 - **Log authors**: anyone who can send network traffic can influence log fields (signatures, IPs, HTTP data). Treated as untrusted input.
 
@@ -43,6 +43,7 @@ On Linux/macOS the databases and CLI exports are created readable by the current
 | Spreadsheet formula injection in exports | CSV cells starting with `=`, `+`, `-`, `@` are neutralized |
 | Path tricks to read or write other files | Paths must stay inside the project, Suricata's log folders, or `AUTODEFENDER_ALLOWED_DIRS`; symlinks are resolved first |
 | Alert floods exhausting the machine | Bounded AI worker pool, a per-minute AI call budget, repeat-alert cooldowns, capped per-IP tracking |
+| Blocking the victim or an ordinary server instead of the attacker | A drop rule is only proposed if the alert shows that its source opened the connection (Suricata's `direction` field) or names it as the attacker (the rule's `target` keyword), and never for your own address in outgoing traffic; otherwise a person is asked to check |
 | Two people approving the same action at once | Actions are claimed atomically in the database before anything is written |
 | Real people or companies named in demo data | `tools/check_demo_data.py` fails on real IPs, AS numbers, or organization names (runs in CI) |
 | Vulnerable or fake dependencies | Only well-known packages; pip-audit in CI plus GitHub's Dependabot alerts (a repo setting); GitHub Actions pinned to commit SHAs |

@@ -6,15 +6,13 @@ import os
 import re
 
 import streamlit as st
-from pathlib import Path
 from typing import Dict, List, Any
 
+from autodefender.playbooks import SHIPPED_PLAYBOOKS, playbook_load_path, playbook_save_path
 from autodefender.utils.display import md_escape
 from streamlit_pages.session_config import DEMO_LOCKED, public_demo, record
 
 logger = logging.getLogger(__name__)
-
-PLAYBOOK_FILE = Path("playbooks/playbooks.json")
 
 ACTION_TYPES = [
     "SURICATA_DROP_RULE",
@@ -27,19 +25,23 @@ SEVERITY_OPTIONS = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 PLAYBOOK_ID_PATTERN = re.compile(r"[a-z0-9_]{1,50}")
 
 
-def load_playbooks() -> List[Dict[str, Any]]:
-    """Load playbooks from JSON file."""
-    if not PLAYBOOK_FILE.exists():
+def load_playbooks() -> List[Dict[str, Any]] | None:
+    """Load playbooks from JSON file. None if the file is damaged, so that nothing is saved over it."""
+    playbook_file = SHIPPED_PLAYBOOKS if public_demo() else playbook_load_path()
+    if not playbook_file.exists():
         return []
     
     try:
-        with open(PLAYBOOK_FILE, 'r', encoding='utf-8') as f:
+        with open(playbook_file, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise ValueError("The playbook file is not a list")
+        return data
     except Exception:
         logger.exception("Error loading playbooks")
-        st.error("Could not load playbooks. Check the server log for details.")
-        return []
+        st.error(f"Could not load playbooks. Repair or remove {playbook_file} first: saving now would replace it. "
+                 "Check the server log for details.")
+        return None
 
 
 def save_playbooks(playbooks: List[Dict[str, Any]]) -> bool:
@@ -48,12 +50,13 @@ def save_playbooks(playbooks: List[Dict[str, Any]]) -> bool:
         st.error(DEMO_LOCKED)
         return False
     try:
-        PLAYBOOK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        playbook_file = playbook_save_path()
+        playbook_file.parent.mkdir(parents=True, exist_ok=True)
         # Write a temporary file and swap it in so a crash can't leave a half-written file
-        temp_file = PLAYBOOK_FILE.with_suffix(".json.tmp")
+        temp_file = playbook_file.with_suffix(".json.tmp")
         with open(temp_file, 'w', encoding='utf-8') as f:
             json.dump(playbooks, f, indent=2)
-        os.replace(temp_file, PLAYBOOK_FILE)
+        os.replace(temp_file, playbook_file)
         return True
     except Exception:
         logger.exception("Error saving playbooks")
@@ -101,12 +104,15 @@ def show():
         st.info("Playbooks are read-only in the public demo. " + DEMO_LOCKED)
     
     playbooks = load_playbooks()
+    if playbooks is None:
+        return
     
     # Sidebar for playbook selection
     st.sidebar.header("Playbooks")
     
-    if 'selected_playbook_idx' not in st.session_state:
-        st.session_state.selected_playbook_idx = None
+    # Kept by ID: another session can delete a playbook, which moves the ones after it
+    if 'selected_playbook_id' not in st.session_state:
+        st.session_state.selected_playbook_id = None
     
     if 'creating_new' not in st.session_state:
         st.session_state.creating_new = False
@@ -114,21 +120,23 @@ def show():
     # List existing playbooks
     for idx, pb in enumerate(playbooks):
         if st.sidebar.button(f"[Playbook] {md_escape(pb['name'])}", key=f"pb_{idx}"):
-            st.session_state.selected_playbook_idx = idx
+            st.session_state.selected_playbook_id = pb['id']
             st.session_state.creating_new = False
     
     if st.sidebar.button("+ Create New Playbook"):
         st.session_state.creating_new = True
-        st.session_state.selected_playbook_idx = None
+        st.session_state.selected_playbook_id = None
     
     # Main editor area
     if st.session_state.creating_new:
         st.subheader("Create New Playbook")
         edit_playbook_form(None, playbooks)
     
-    elif st.session_state.selected_playbook_idx is not None:
-        idx = st.session_state.selected_playbook_idx
-        if idx < len(playbooks):
+    elif st.session_state.selected_playbook_id is not None:
+        idx = next((i for i, pb in enumerate(playbooks) if pb['id'] == st.session_state.selected_playbook_id), None)
+        if idx is None:
+            st.info("That playbook no longer exists. Select another one from the sidebar.")
+        else:
             st.subheader(f"Edit: {playbooks[idx]['name']}")
             edit_playbook_form(playbooks[idx], playbooks, idx)
     
@@ -166,7 +174,8 @@ def edit_playbook_form(playbook: Dict[str, Any] | None, all_playbooks: List[Dict
         default_steps = []
     
     # Initialize steps in session state (outside form)
-    form_key = f"playbook_form_{idx if idx is not None else 'new'}"
+    # Keyed by ID, not position: deleting a playbook moves the ones after it
+    form_key = f"playbook_form_{playbook['id']}" if playbook else "new_playbook_form"
     if f'editing_steps_{form_key}' not in st.session_state:
         st.session_state[f'editing_steps_{form_key}'] = default_steps.copy() if default_steps else []
     
@@ -290,7 +299,7 @@ def edit_playbook_form(playbook: Dict[str, Any] | None, all_playbooks: List[Dict
                     record("playbook_saved", {"id": pb_id, "name": pb_name, "steps": len(new_playbook["steps"])})
                     st.success(f"Playbook '{pb_name}' saved successfully!")
                     st.session_state.creating_new = False
-                    st.session_state.selected_playbook_idx = None
+                    st.session_state.selected_playbook_id = None
                     if f'editing_steps_{form_key}' in st.session_state:
                         del st.session_state[f'editing_steps_{form_key}']
                     st.rerun()
@@ -300,7 +309,7 @@ def edit_playbook_form(playbook: Dict[str, Any] | None, all_playbooks: List[Dict
             if save_playbooks(all_playbooks):
                 record("playbook_deleted", {"id": removed.get("id")})
                 st.success("Playbook deleted.")
-                st.session_state.selected_playbook_idx = None
+                st.session_state.selected_playbook_id = None
                 if f'editing_steps_{form_key}' in st.session_state:
                     del st.session_state[f'editing_steps_{form_key}']
                 st.rerun()

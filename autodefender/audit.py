@@ -34,8 +34,8 @@ def audit_db_path() -> str:
     return os.getenv(AUDIT_DB_ENV, DEFAULT_AUDIT_DB)
 
 
-def _connect() -> sqlite3.Connection:
-    path = audit_db_path()
+def _connect(path: Optional[str] = None) -> sqlite3.Connection:
+    path = path or audit_db_path()
     is_new = not os.path.exists(path)
     conn = sqlite3.connect(path, timeout=10)
     if is_new and os.name == "posix":
@@ -59,15 +59,17 @@ def _entry_hash(timestamp: str, username: str, action: str, details: str, prev_h
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def record(username: str, action: str, details: Optional[dict] = None) -> None:
-    """Append an entry to the audit log. Never raises; failures are logged."""
+def record(username: str, action: str, details: Optional[dict] = None, path: Optional[str] = None) -> None:
+    """Append an entry to the audit log (at path, if given). Never raises; failures are logged."""
     try:
         details_text = json.dumps(details or {}, sort_keys=True, default=str)[:4000]
         # Fixed-width timestamps so text comparison matches time order
         timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with _lock:
-            conn = _connect()
+            conn = _connect(path)
             try:
+                # Take the write lock before reading, so another process can't add an entry in between
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
                 prev_hash = row[0] if row else GENESIS_HASH
                 entry_hash = _entry_hash(timestamp, username, action, details_text, prev_hash)
@@ -83,10 +85,10 @@ def record(username: str, action: str, details: Optional[dict] = None) -> None:
         logger.error(f"Could not write audit log entry for {action}: {e}")
 
 
-def entries(limit: int = 500) -> List[dict]:
+def entries(limit: int = 500, path: Optional[str] = None) -> List[dict]:
     """Return the most recent audit entries, newest first."""
     with _lock:
-        conn = _connect()
+        conn = _connect(path)
         try:
             rows = conn.execute(
                 "SELECT id, timestamp, username, action, details FROM audit_log ORDER BY id DESC LIMIT ?",
@@ -131,10 +133,10 @@ def recent(actions: Iterable[str], since: datetime) -> List[dict]:
     return result
 
 
-def verify() -> Tuple[bool, Optional[int]]:
+def verify(path: Optional[str] = None) -> Tuple[bool, Optional[int]]:
     """Check the hash chain. Returns (True, None) or (False, id of the first bad entry)."""
     with _lock:
-        conn = _connect()
+        conn = _connect(path)
         try:
             rows = conn.execute(
                 "SELECT id, timestamp, username, action, details, prev_hash, hash FROM audit_log ORDER BY id"

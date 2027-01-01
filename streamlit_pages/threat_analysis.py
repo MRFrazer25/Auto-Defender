@@ -1,6 +1,6 @@
 """Threat analysis page with filtering and export."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.express as px
@@ -8,7 +8,6 @@ import streamlit as st
 
 from autodefender.database import Database
 from autodefender.exporter import threats_to_csv, threats_to_json
-from autodefender.filter import ThreatFilter
 from autodefender.mitre import technique_labels
 from autodefender.utils.path_utils import sanitize_filename
 from streamlit_pages.session_config import config_from_session, record
@@ -23,7 +22,6 @@ def show() -> None:
     except ValueError as exc:
         st.error(f"Invalid path in current settings: {exc}")
         return
-    threat_filter = ThreatFilter()
 
     st.subheader("Filter options")
     filter_col1, filter_col2, filter_col3 = st.columns(3)
@@ -56,20 +54,20 @@ def show() -> None:
     end_datetime = None
 
     with date_col1:
-        use_date_filter = st.checkbox("Use date range filter")
+        use_date_filter = st.checkbox("Use date range filter", help="Times are in UTC, like the results.")
         if use_date_filter:
             start_date = st.date_input(
                 "Start date",
-                value=datetime.now() - timedelta(days=7),
+                value=datetime.now(timezone.utc) - timedelta(days=7),
             )
             start_time = st.time_input("Start time", value=datetime.min.time())
-            start_datetime = datetime.combine(start_date, start_time).astimezone()
+            start_datetime = datetime.combine(start_date, start_time, tzinfo=timezone.utc)
 
     with date_col2:
         if use_date_filter:
-            end_date = st.date_input("End date", value=datetime.now())
+            end_date = st.date_input("End date", value=datetime.now(timezone.utc))
             end_time = st.time_input("End time", value=datetime.max.time())
-            end_datetime = datetime.combine(end_date, end_time).astimezone()
+            end_datetime = datetime.combine(end_date, end_time, tzinfo=timezone.utc)
 
     ip_col1, ip_col2 = st.columns(2)
 
@@ -92,37 +90,17 @@ def show() -> None:
 
     st.markdown("---")
 
-    threats = db.get_threats(limit=int(limit))
-
-    if severities:
-        threats = threat_filter.filter_by_severity_list(threats, severities)
-
-    if ai_choice == "Only with explanation":
-        threats = threat_filter.filter_threats(threats, has_ai_explanation=True)
-    elif ai_choice == "Only without explanation":
-        threats = threat_filter.filter_threats(threats, has_ai_explanation=False)
-
-    if use_date_filter and start_datetime and end_datetime:
-        threats = threat_filter.filter_threats(
-            threats,
-            start_time=start_datetime,
-            end_time=end_datetime,
-        )
-
-    if source_ip_filter:
-        threats = threat_filter.filter_threats(
-            threats,
-            source_ip=source_ip_filter,
-        )
-
-    if dest_ip_filter:
-        threats = threat_filter.filter_threats(
-            threats,
-            dest_ip=dest_ip_filter,
-        )
-
-    if search_query:
-        threats = threat_filter.search_threats(threats, search_query)
+    # Every filter applies before the row limit, so older matches aren't left out
+    threats = db.search_threats(
+        limit=int(limit),
+        severities=severities,
+        text=search_query,
+        source_ip=source_ip_filter,
+        dest_ip=dest_ip_filter,
+        has_ai_explanation={"All": None, "Only with explanation": True, "Only without explanation": False}[ai_choice],
+        start_time=start_datetime,
+        end_time=end_datetime,
+    )
 
     st.subheader(f"Analysis results ({len(threats)} threats)")
 
@@ -159,7 +137,7 @@ def show() -> None:
                 table_rows.append(
                     {
                         "ID": threat.id,
-                        "Timestamp": timestamp_str,
+                        "Timestamp (UTC)": timestamp_str,
                         "Severity": threat.severity,
                         "Event type": threat.event_type,
                         "Source IP": threat.source_ip or "N/A",
@@ -183,9 +161,12 @@ def show() -> None:
                 export_format = st.selectbox("Format", ["JSON", "CSV"])
 
             with export_col2:
+                # Set the default once: a new one on every rerun would replace what was typed
+                if "export_filename" not in st.session_state:
+                    st.session_state.export_filename = f"threats_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 export_filename = st.text_input(
                     "File name",
-                    value=f"threats_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+                    key="export_filename",
                     placeholder="Example: threats_export",
                 )
 

@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
 
 # Virtual environments
 venv/
@@ -28,6 +32,7 @@ playbooks/*.tmp
 # GeoIP databases and rule tracking (user-specific)
 *.mmdb
 suricata_rules/autodefender_blocks.json*
+suricata_rules/autodefender_reload_pending
 suricata_rules/*.tmp
 suricata_rules/*.lock
 
@@ -42,6 +47,8 @@ keys/
 
 # User-specific IP lists
 ip_lists.json
+ip_lists.json.lock
+ip_lists.json.tmp
 
 # Generated files
 demo/generated/
