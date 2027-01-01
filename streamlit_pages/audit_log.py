@@ -4,17 +4,22 @@ import pandas as pd
 import streamlit as st
 
 from autodefender import audit
+from streamlit_pages.session_config import session_audit_path
+
+
 def show() -> None:
     """Render the audit log."""
     st.markdown('<div class="main-header">Audit Log</div>', unsafe_allow_html=True)
+    path = session_audit_path()
     st.caption(
-        f"Sign-ins, approvals, unblocks, settings and data changes are recorded locally in {audit.audit_db_path()}. "
-        "Each entry is hash-chained to the previous one, so edits or deletions are detectable."
+        f"Sign-ins, approvals, unblocks, settings and data changes are recorded locally in {path or audit.audit_db_path()}. "
+        "Each entry is hash-chained to the previous one, so changed entries and ones removed from the middle are detectable. "
+        "Removing the newest entries is not."
     )
 
-    ok, bad_id = audit.verify()
+    ok, bad_id = audit.verify(path)
     if ok:
-        st.success("Integrity check passed: the log has not been altered.")
+        st.success("Integrity check passed: the entries shown form an unbroken chain.")
     else:
         st.error(f"Integrity check failed at entry {bad_id}: the log was edited or entries were removed.")
 
@@ -24,7 +29,7 @@ def show() -> None:
     with col2:
         user_filter = st.text_input("Filter by action")
 
-    rows = audit.entries(limit=int(limit))
+    rows = audit.entries(limit=int(limit), path=path)
     if user_filter:
         needle = user_filter.lower()
         rows = [r for r in rows if needle in r["action"].lower() or needle in r["details"].lower()]

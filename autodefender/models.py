@@ -32,7 +32,7 @@ class Action:
     threat_id: int
     action_type: str  # LOG, ALERT, BLOCK_IP, RATE_LIMIT, TERMINATE, SURICATA_DROP_RULE, WEBHOOK_NOTIFY
     description: str
-    status: str  # RECOMMENDED, EXECUTED, REJECTED, FAILED
+    status: str  # RECOMMENDED, PROCESSING, EXECUTED, RELOAD_NEEDED, DRY_RUN, REJECTED, FAILED
     timestamp: datetime
     id: Optional[int] = None
     executed_at: Optional[datetime] = None

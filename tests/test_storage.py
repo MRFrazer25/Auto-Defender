@@ -2,8 +2,11 @@
 
 import json
 import os
+import shutil
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -156,3 +159,123 @@ def test_path_allow_list_rejects_sibling_folders(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTODEFENDER_ALLOWED_DIRS", str(tmp_path / "data"))
     with pytest.raises(ValueError):
         sanitize_path(str(tmp_path / "data-other" / "x.db"))
+
+
+def test_pending_actions_are_found_behind_newer_ones(db):
+    def add(status, minutes):
+        db.add_action(Action(threat_id=1, action_type="LOG", description=status, status=status,
+                             timestamp=T0 + timedelta(minutes=minutes)))
+
+    add("RECOMMENDED", 0)
+    for i in range(20):
+        add("EXECUTED", 1 + i)
+    assert [a.status for a in db.get_actions(statuses=["RECOMMENDED", "FAILED"], limit=5)] == ["RECOMMENDED"]
+    assert len(db.get_actions(limit=5)) == 5
+    assert db.count_actions_by_status() == {"RECOMMENDED": 1, "EXECUTED": 20}
+
+
+def test_database_from_an_earlier_version_still_opens(tmp_path):
+    """The shipped demo database was written before these queries existed."""
+    path = tmp_path / "old.db"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "demo" / "demo_config.db", path)
+    old = Database(str(path))
+    try:
+        assert old.count_actions_by_status() == {"EXECUTED": 7, "RECOMMENDED": 2}
+        assert len(old.get_actions(statuses=["RECOMMENDED"])) == 2
+        assert {t.severity for t in old.get_threats(severities=["HIGH", "CRITICAL"])} == {"HIGH", "CRITICAL"}
+        pending = old.get_actions(statuses=["RECOMMENDED"])[0]
+        assert old.transition_action(pending.id, "RECOMMENDED", "REJECTED")
+    finally:
+        old.close()
+
+
+def test_newest_threats_come_first_whatever_their_time_zone(db):
+    west = timezone(timedelta(hours=-6))
+    db.add_threat(make_threat("203.0.113.1", "older", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)))
+    db.add_threat(make_threat("203.0.113.2", "newer", datetime(2026, 1, 1, 6, 30, tzinfo=west)))  # 12:30 UTC
+    for search in (db.get_threats, db.search_threats):
+        assert [t.description for t in search(limit=1)] == ["newer"]
+        assert [t.description for t in search()] == ["newer", "older"]
+
+
+def test_database_search_matches_the_command_line_filters(db):
+    """The console filters in SQL and the CLI in Python; both must agree."""
+    rows = [("203.0.113.1", "SSH scan 100%", T0, "HIGH", "Block it"), ("203.0.113.12", "ssh_probe", T0, "LOW", None),
+            ("2001:DB8::1", "\u00c9CLAIR probe", T0 + timedelta(hours=2), "HIGH", ""),
+            (None, "naive", datetime(2026, 1, 1, 13, 0), "MEDIUM", "scan text"),
+            ("198.51.100.1", "offset", datetime(2026, 1, 1, 6, 30, tzinfo=timezone(timedelta(hours=-6))), "LOW", None)]
+    for ip, description, timestamp, severity, explanation in rows:
+        threat = make_threat(ip, description, timestamp, severity)
+        threat.ai_explanation, threat.dest_ip = explanation, "10.0.0.5" if severity == "HIGH" else None
+        db.add_threat(threat)
+    python = ThreatFilter()
+    for query in ("", "scan", "SSH", "\u00e9clair", "100%", "h_p", "2001:db8", "alert", "missing"):
+        for fields in ({}, {"source_ip": "203.0.113.1"}, {"source_ip": "db8"}, {"dest_ip": "10.0"},
+                       {"has_ai_explanation": True}, {"has_ai_explanation": False},
+                       {"start_time": T0 + timedelta(minutes=30), "end_time": T0 + timedelta(hours=1)}):
+            expected = python.filter_threats(db.get_threats(), **fields)
+            if query:
+                expected = python.search_threats(expected, query)
+            found = db.search_threats(text=query, **fields)
+            newest_first = sorted(expected, key=lambda t: t.timestamp, reverse=True)
+            assert [t.id for t in found] == [t.id for t in newest_first], (query, fields)
+    assert len(db.search_threats(limit=2)) == 2
+    assert [t.description for t in db.search_threats(text="scan", include_analysis=False)] == ["SSH scan 100%"]
+    assert len(db.search_threats(severities=["HIGH"])) == 2
+
+
+CRITICAL_ALERT = json.dumps({
+    "timestamp": T0.isoformat(), "event_type": "alert", "src_ip": "203.0.113.40", "dest_ip": "10.0.0.5",
+    "dest_port": 80, "alert": {"signature": "critical test", "category": "x", "severity": 1}}).encode()
+
+
+@pytest.mark.parametrize("bad_line", [
+    b"",  # Control: a clean log
+    b'{"event_type": "flow", "src_ip": ["192.0.2.1"], "dest_port": 80}',
+    b'{"event_type": "alert", "src_ip": "192.0.2.1", "dest_ip": ["10.0.0.5"], "alert": {"signature": "y"}}',
+    b'{"event_type": "flow", "src_ip": "192.0.2.\xff"}',
+])
+def test_one_bad_event_does_not_end_the_analysis(tmp_path, bad_line):
+    log = tmp_path / "eve.json"
+    log.write_bytes(bad_line + b"\n" + CRITICAL_ALERT + b"\n")
+    config = Config()
+    config.db_path = str(tmp_path / "hist.db")
+    config.ollama_endpoint = "http://127.0.0.1:9"
+    analyzer = HistoricalAnalyzer(config)
+    try:
+        threats = analyzer.analyze_file(str(log))
+        assert "CRITICAL" in [t.severity for t in threats]
+        assert all(t.id for t in threats)  # Only stored threats are reported
+    finally:
+        analyzer.close()
+
+
+def test_time_limits_compare_moments_not_text(db):
+    pacific = timezone(timedelta(hours=-8))
+    db.add_threat(make_threat("203.0.113.2", "17:00 UTC", datetime(2026, 1, 1, 9, 0, tzinfo=pacific)))
+    db.add_threat(make_threat("203.0.113.3", "15:00 UTC", datetime(2026, 1, 1, 15, 0, tzinfo=timezone.utc)))
+    limit = datetime(2026, 1, 1, 16, 0, tzinfo=timezone.utc)
+    assert [t.description for t in db.get_threats(start_time=limit)] == ["17:00 UTC"]
+    assert [t.description for t in db.get_threats(end_time=limit)] == ["15:00 UTC"]
+
+
+def test_a_file_that_was_only_partly_analyzed_is_named(tmp_path, monkeypatch):
+    log = tmp_path / "eve.json"
+    log.write_bytes(CRITICAL_ALERT + b"\n")
+    config = Config()
+    config.db_path = str(tmp_path / "part.db")
+    config.ollama_endpoint = "http://127.0.0.1:9"
+    analyzer = HistoricalAnalyzer(config)
+    try:
+        analyzer.analyze_file(str(log))
+        assert analyzer.incomplete_files == []
+
+        def locked(threat):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(analyzer.database, "add_threat", locked)
+        log.write_bytes(CRITICAL_ALERT.replace(b"critical test", b"another test") + b"\n")
+        analyzer.analyze_file(str(log))
+        assert analyzer.incomplete_files == [str(log)]
+    finally:
+        analyzer.close()

@@ -4,7 +4,10 @@ and triggers threat detection and AI analysis in background threads
 to avoid blocking the main monitoring loop.
 """
 
+import glob
+import json
 import logging
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -21,10 +24,13 @@ from autodefender.database import Database
 from autodefender.detector import ThreatDetector
 from autodefender.models import Threat, Action
 from autodefender.parser import MAX_EVENT_LENGTH, SuricataParser
-from autodefender.suricata_manager import SuricataManager
+from autodefender.suricata_manager import SuricataManager, rule_matches_source
 from autodefender.utils.geoip import enrich_threat_context
 
 logger = logging.getLogger(__name__)
+
+# Each attempt already waits for the database's own timeout
+DB_LOCK_ATTEMPTS = 6
 
 # Bound how much of a growing log we pull into memory on each pass
 READ_CHUNK_SIZE = 4 * 1024 * 1024
@@ -105,9 +111,13 @@ class SuricataLogHandler(FileSystemEventHandler):
                 current_size = stat.st_size
                 file_id = (stat.st_dev, stat.st_ino)
                 # A rotated-in file may already be larger than our old position, so compare identity too
-                replaced = self._file_id is not None and file_id != self._file_id
+                previous_id = self._file_id
+                replaced = previous_id is not None and file_id != previous_id
+                if replaced:
+                    self._finish_rotated_file(previous_id)
+                    if current_size == 0:
+                        return  # Suricata writes to the renamed log until it reopens, so stay with that one
                 self._file_id = file_id
-
                 if replaced or current_size < self.last_position:
                     logger.info(f"Log file {self.file_path} was rotated or truncated; reading from the start")
                     self.last_position = 0
@@ -116,39 +126,67 @@ class SuricataLogHandler(FileSystemEventHandler):
                 
                 # Check if file actually grew
                 if current_size == self.last_position:
+                    self._finish_last_line()
                     return
                 
-                with open(self.file_path, 'rb') as f:
-                    f.seek(self.last_position)
-                    while True:
-                        chunk = f.read(READ_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        self.last_position += len(chunk)
-                        data = self._partial + chunk
-                        if self._skip_rest_of_line:
-                            newline = data.find(b'\n')
-                            if newline == -1:
-                                self._partial = b""
-                                continue
-                            data = data[newline + 1:]
-                            self._skip_rest_of_line = False
-                        parts = data.split(b'\n')
-                        self._partial = parts.pop()
-                        if len(self._partial) > MAX_EVENT_LENGTH:
-                            logger.warning(
-                                "Discarding oversized unterminated log line (%s bytes)",
-                                len(self._partial),
-                            )
-                            self._partial = b""
-                            self._skip_rest_of_line = True
-                        for raw_line in parts:
-                            line = raw_line.decode('utf-8', errors='replace').strip()
-                            if line:
-                                self.callback(line)
+                self._read_lines(self.file_path)
             
             except Exception as e:
                 logger.error(f"Error reading new lines from {self.file_path}: {e}", exc_info=True)
+
+    def _finish_last_line(self):
+        """Process a last line that has no line break, once it is a whole JSON object."""
+        if not self._partial.strip():
+            return
+        try:
+            event = json.loads(self._partial)
+        except ValueError:
+            return  # Still being written
+        if isinstance(event, dict):
+            line, self._partial = self._partial, b""
+            self.callback(line.decode('utf-8', errors='replace').strip())
+
+    def _finish_rotated_file(self, file_id: tuple):
+        """Read what was written to the old log after the last read, if rotation only renamed it."""
+        try:
+            for path in self.file_path.parent.glob(f"{glob.escape(self.file_path.stem)}*"):
+                stat = path.stat()
+                if (stat.st_dev, stat.st_ino) == file_id and stat.st_size >= self.last_position:
+                    self._read_lines(path)
+                    return
+        except OSError as e:
+            logger.warning(f"Could not finish reading the rotated log: {e}")
+
+    def _read_lines(self, path: Path):
+        """Pass each complete line after last_position to the callback."""
+        with open(path, 'rb') as f:
+            f.seek(self.last_position)
+            while True:
+                chunk = f.read(READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                self.last_position += len(chunk)
+                data = self._partial + chunk
+                if self._skip_rest_of_line:
+                    newline = data.find(b'\n')
+                    if newline == -1:
+                        self._partial = b""
+                        continue
+                    data = data[newline + 1:]
+                    self._skip_rest_of_line = False
+                parts = data.split(b'\n')
+                self._partial = parts.pop()
+                if len(self._partial) > MAX_EVENT_LENGTH:
+                    logger.warning(
+                        "Discarding oversized unterminated log line (%s bytes)",
+                        len(self._partial),
+                    )
+                    self._partial = b""
+                    self._skip_rest_of_line = True
+                for raw_line in parts:
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if line:
+                        self.callback(line)
 
 
 class RealTimeMonitor:
@@ -347,6 +385,16 @@ class RealTimeMonitor:
         except Exception as e:
             logger.error(f"Error processing event: {e}", exc_info=True)
     
+    def _store_threat(self, threat: Threat) -> int:
+        """Save a threat, waiting for a locked database: the log line is read only once."""
+        for attempt in range(DB_LOCK_ATTEMPTS):
+            try:
+                return self.database.add_threat(threat)
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or not self.running or attempt == DB_LOCK_ATTEMPTS - 1:
+                    raise
+                logger.warning("The database is locked; trying to save the threat again")
+
     def _handle_threat(self, threat: Threat):
         """Handle a detected threat."""
         self.threats_detected += 1
@@ -359,7 +407,7 @@ class RealTimeMonitor:
             threat.metadata["geo_context"] = enriched["geo_context"]
 
         # Store in database
-        threat_id = self.database.add_threat(threat)
+        threat_id = self._store_threat(threat)
         threat.id = threat_id
 
         # Generate the AI explanation in the bounded worker pool; if it's full
@@ -446,21 +494,32 @@ class RealTimeMonitor:
                     self.database.update_action_description(action.id, rule_text)
 
             if getattr(self.config, 'AUTO_APPROVE_SURICATA', False):
+                problem = self.suricata_manager.blocking_problem()
+                if problem:
+                    logger.error(f"Left the rule for threat {threat.id} pending: {problem}")
+                    return
                 for action in suricata_actions:
                     # Claim first so a person approving in the web console can't race this
                     if action.id and not self.database.transition_action(action.id, 'RECOMMENDED', 'PROCESSING'):
                         continue
-                    success = self.suricata_manager.add_custom_rule(rule_text)
-                    if action.id:
-                        if success:
-                            self.database.update_action_status(action.id, 'EXECUTED', datetime.now())
-                        else:
-                            self.database.update_action_status(action.id, 'FAILED')
+                    try:
+                        success = (rule_matches_source(rule_text, threat.source_ip)
+                                   and self.suricata_manager.add_custom_rule(rule_text))
+                    except Exception as e:
+                        # Without this the action would stay in PROCESSING, where nobody can approve or reject it
+                        logger.error(f"Error writing the rule for threat {threat.id}: {e}")
+                        success = False
                     if success:
-                        logger.info(f"Auto-executed Suricata rule for threat {threat.id}")
-                        audit.record("system", "rule_auto_approved", {"threat_id": threat.id, "rule": rule_text})
+                        status = self._mark_applied(action, f"Auto-approved the Suricata rule for threat {threat.id}")
+                        audit.record("system", "rule_auto_approved", {
+                            "threat_id": threat.id, "rule": rule_text, "dry_run": self.config.SURICATA_DRY_RUN,
+                            "status": status,
+                        })
                     else:
+                        if action.id:
+                            self.database.update_action_status(action.id, 'FAILED')
                         logger.error(f"Failed to execute Suricata rule for threat {threat.id}")
+                        audit.record("system", "action_failed", {"action_id": action.id, "threat_id": threat.id})
             elif self.queue_suricata_approvals:
                 # Queue for the CLI approval prompt
                 with self._pending_lock:
@@ -476,6 +535,19 @@ class RealTimeMonitor:
         logger.warning(f"Left Suricata action {action.id} pending (approval prompt unavailable)")
         self._remove_pending(action)
     
+    def _mark_applied(self, action: Action, event: str) -> str:
+        """Record and log what an accepted rule led to. Returns the action's new status."""
+        status = self.suricata_manager.applied_status()
+        if action.id:
+            self.database.update_action_status(action.id, status, datetime.now() if status == 'EXECUTED' else None)
+        if status == 'DRY_RUN':
+            logger.info(f"{event} (dry run: nothing was written)")
+        elif status == 'RELOAD_NEEDED':
+            logger.warning(f"{event}. It is written but not in force: Suricata has not confirmed a reload")
+        else:
+            logger.info(f"{event}: it is in the rules file")
+        return status
+
     def _remove_pending(self, action: Action):
         """Drop an action from the CLI approval queue."""
         with self._pending_lock:
@@ -498,6 +570,10 @@ class RealTimeMonitor:
             if not self.suricata_manager:
                 logger.warning("Suricata manager not initialized")
                 return False
+            problem = self.suricata_manager.blocking_problem()
+            if problem:
+                logger.error(f"Left Suricata action {action.id} pending: {problem}")
+                return False
             # Claim the action so the web console can't approve it at the same time
             if action.id and not self.database.transition_action(action.id, 'RECOMMENDED', 'PROCESSING'):
                 logger.info(f"Suricata action {action.id} was already handled")
@@ -506,20 +582,25 @@ class RealTimeMonitor:
             # The action description contains the complete rule text
             rule = action.description.strip()
             try:
-                success = bool(rule) and self.suricata_manager.add_custom_rule(rule)
+                threat = self.database.get_threat(action.threat_id) if action.threat_id else None
+                if threat and rule_matches_source(rule, threat.source_ip):
+                    success = self.suricata_manager.add_custom_rule(rule)
+                else:
+                    logger.error(f"Refusing action {action.id}: its rule is not for the threat's own source IP")
+                    success = False
             except Exception as e:
                 logger.error(f"Error approving Suricata action: {e}")
                 success = False
             
-            if action.id:
-                if success:
-                    self.database.update_action_status(action.id, 'EXECUTED', datetime.now())
-                else:
-                    self.database.update_action_status(action.id, 'FAILED')
             if success:
-                logger.info(f"Approved and executed Suricata action {action.id}")
-                audit.record("cli", "action_approved", {"action_id": action.id, "rule": rule})
+                status = self._mark_applied(action, f"Approved Suricata action {action.id}")
+                audit.record("cli", "action_approved", {
+                    "action_id": action.id, "rule": rule, "dry_run": self.config.SURICATA_DRY_RUN,
+                    "status": status,
+                })
             else:
+                if action.id:
+                    self.database.update_action_status(action.id, 'FAILED')
                 logger.error(f"Failed to execute Suricata action {action.id}")
                 audit.record("cli", "action_failed", {"action_id": action.id})
             return success

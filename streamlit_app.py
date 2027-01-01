@@ -24,7 +24,7 @@ from streamlit_pages import (
     action_management, audit_log, dashboard, documentation, incidents, ip_management, playbook_editor, settings,
     setup, threat_analysis,
 )
-from streamlit_pages.session_config import PASSWORD_ENV, configured_password, public_demo
+from streamlit_pages.session_config import PASSWORD_ENV, SecretsError, configured_password, public_demo
 
 logging.basicConfig(
     level=logging.INFO,
@@ -195,7 +195,16 @@ def require_password() -> bool:
     The public Streamlit demo leaves it unset. Set it for a local or shared deployment
     that should not be open to everyone who can reach the page.
     """
-    password_required = configured_password()
+    try:
+        password_required = configured_password()
+    except SecretsError:
+        logger.exception("Streamlit secrets could not be read")
+        st.title("AutoDefender Web Console")
+        st.error(
+            "The Streamlit secrets file can't be read, so the console stays closed in case it holds the password. "
+            "Fix or remove the file and restart the console. The server log has the details."
+        )
+        st.stop()
     if not password_required:
         st.session_state.authenticated = True
         return True
@@ -321,7 +330,7 @@ def main() -> None:
     st.sidebar.title("AutoDefender")
     if public_demo():
         st.sidebar.info(
-            "Public demo: uploads, edits, data clearing, webhooks, and custom AI endpoints are off, "
+            "Public demo: your own files, uploads, edits, data clearing, webhooks, and custom AI endpoints are off, "
             "and rule changes are dry runs. Set AUTODEFENDER_UI_PASSWORD to turn them on."
         )
     if configured_password() and st.sidebar.button("Sign out"):

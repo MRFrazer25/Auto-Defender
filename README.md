@@ -46,12 +46,12 @@ AutoDefender started as my senior year college capstone project in fall 2025. I 
 The quickest way to try everything (AutoDefender, a local Ollama, and a replayer that feeds the sample Suricata log):
 
 ```bash
-cp .env.example .env        # then set AUTODEFENDER_UI_PASSWORD to your own long password, or delete that line for an open console
+cp .env.example .env        # then set AUTODEFENDER_UI_PASSWORD to your own long password, or delete that line for an open demo console
 docker compose up -d --build
 docker compose exec ollama ollama pull <model>   # optional; then set OLLAMA_MODEL=<model> in .env and run docker compose up -d again
 ```
 
-Open http://localhost:8501 (sign in if you set a password) and start monitoring `/var/log/suricata/eve.json` on the Dashboard. Data (database, audit log, rules, IP lists, uploads, and the demo copy) is kept in the `autodefender-data` volume. The console is published on `127.0.0.1` only and Ollama is not exposed at all.
+Open http://localhost:8501, sign in, and start monitoring `/var/log/suricata/eve.json` on the Dashboard. (Without a password the console only works with its built-in demo log and database.) Data (database, audit log, rules, IP lists, edited playbooks, uploads, and the demo copy) is kept in the `autodefender-data` volume. The console is published on `127.0.0.1` only and Ollama is not exposed at all.
 
 To watch a real Suricata on a Linux host, remove the `replayer` service and mount the host's log folder read-only on the `autodefender` service: `- /var/log/suricata:/var/log/suricata:ro`. (Docker Desktop on Windows/macOS can't capture host network traffic, so run Suricata itself outside Docker there.)
 
@@ -113,7 +113,7 @@ The demo database (`demo/demo_config.db`) is pre-populated and included in the r
 
 5. **Choose how you want to run AutoDefender**
    - **Streamlit UI (recommended for most people)**:  
-     Optionally set a console password (12+ characters) to require sign-in, then start the UI:  
+     Set a console password (12+ characters) to use your own logs and database, then start the UI. Without one, the console is open and only shows the built-in demo:  
      PowerShell: `$env:AUTODEFENDER_UI_PASSWORD = "choose-a-long-password"`  
      macOS/Linux: `export AUTODEFENDER_UI_PASSWORD="choose-a-long-password"`  
      `python -m streamlit run streamlit_app.py`
@@ -163,7 +163,7 @@ The UI will open at `http://localhost:8501` and provides:
 
 **First steps:**
 1. Complete the Setup page before navigating elsewhere. Provide the Suricata log path, database path, and Ollama details.
-2. The console opens with no password, which is how the public Streamlit demo runs. To require sign-in, set `AUTODEFENDER_UI_PASSWORD` (at least 12 characters) before launching, or on Streamlit Community Cloud under **App settings -> Secrets** (see `.streamlit/secrets.toml.example`). Failed sign-ins lock that client after 5 attempts in 5 minutes; a higher global backoff slows guessing without locking the operator out from another address.
+2. The console opens with no password, which is how the public Streamlit demo runs, but then it only uses the built-in demo log and database. To use your own files and require sign-in, set `AUTODEFENDER_UI_PASSWORD` (at least 12 characters) before launching, or on Streamlit Community Cloud under **App settings -> Secrets** (see `.streamlit/secrets.toml.example`). Failed sign-ins lock that client after 5 attempts in 5 minutes; a higher global backoff slows guessing without locking the operator out from another address.
 3. After setup is marked complete, open the Dashboard and click **Start monitoring**. A background monitor tails each log file (handling log rotation), detects threats, and writes them to the database while the dashboard refreshes. Tick "Process existing entries" to analyze a whole uploaded log.
 4. Log paths may be inside the project folder or Suricata's default log folders (`/var/log/suricata`, `C:\Program Files\Suricata\log`). To use other folders (for example `/etc/suricata/rules` for the rules directory), list them in `AUTODEFENDER_ALLOWED_DIRS`, separated by `:` on Linux/macOS or `;` on Windows.
 
@@ -230,6 +230,7 @@ python main.py --monitor /var/log/suricata/eve.json --model <model>
 Manage trusted and malicious IP addresses:
 ```bash
 # Add IP to whitelist (threats from this IP will be ignored)
+# If AutoDefender already blocked it, its drop rule is removed too (reload Suricata afterwards)
 python main.py --whitelist 192.168.1.100
 
 # Add IP to blacklist (traffic from this IP raises a HIGH alert; it is not blocked automatically)
@@ -351,7 +352,7 @@ This command regenerates `demo/demo_config.db` with fresh sample data for testin
 - **Playbook Editor**: Customize response workflows from the Streamlit UI. Define conditions (severity, keywords) and action sequences without editing JSON files manually.
 - **Webhook Notifications**: When you approve a playbook step with `WEBHOOK_NOTIFY`, the console sends a JSON payload to your configured webhook (e.g., Slack/Teams). Leave the webhook URL blank if you prefer to stay offline - no data leaves your machine by default.
 - **GeoIP Context**: Download the free [GeoLite2](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) City (and optionally ASN) database and set `AUTODEFENDER_GEOIP_CITY_DB` / `AUTODEFENDER_GEOIP_ASN_DB` to the `.mmdb` files. Public source IPs are then enriched with location and network data entirely offline. The context appears in AI explanations and webhook notifications.
-- **Blocks and Expiry**: Action Management lists every active drop rule. You can unblock an IP, and Settings has an optional block duration (0 = permanent, the default) after which rules are removed automatically. With `suricatasc` installed, rules can be reloaded without restarting Suricata (button or `SURICATA_AUTO_RELOAD=true`).
+- **Blocks and Expiry**: Action Management lists every active drop rule. You can unblock an IP, and Settings has an optional block duration (0 = permanent, the default) after which rules are removed automatically. With `suricatasc` installed, rules can be reloaded without restarting Suricata (button or `SURICATA_AUTO_RELOAD=true`). If an automatic reload fails, the action is shown as `RELOAD_NEEDED` instead of `EXECUTED`, and approving it again retries the reload.
 - **Multi-Source Monitoring**: Monitor multiple Suricata instances, archived logs, or distributed sensors by entering multiple file paths (one per line) on the Setup page or Dashboard.
 - **Manual Steps**: `BLOCK_IP`, `RATE_LIMIT`, and `TERMINATE` recommendations are recorded as "done" when you mark them, but AutoDefender does not change your firewall. Apply them yourself; only `SURICATA_DROP_RULE` writes a rule.
 
@@ -390,6 +391,10 @@ export AUTODEFENDER_BLOCK_HOURS=0
 export SURICATA_AUTO_RELOAD=false
 export SURICATA_SOCKET=/var/run/suricata/suricata-command.socket
 
+# Your own public addresses or networks. Set this if a computer you protect has a public IP address:
+# without it, AutoDefender can propose blocking that computer when it contacts a malicious server
+export AUTODEFENDER_HOME_NET=203.0.113.0/24
+
 # Suricata integration (optional)
 export SURICATA_ENABLED=true
 export SURICATA_RULES_DIR=./suricata_rules
@@ -402,7 +407,7 @@ export WEBHOOK_URL=https://your-webhook-url   # must be https://
 
 - **Try online**: [https://autodefender.streamlit.app/](https://autodefender.streamlit.app/) - Demo database is pre-loaded and ready to use
 - **Start Suricata**: open PowerShell -> `cd "C:\Program Files\Suricata"` -> `.\suricata.exe -c suricata.yaml -i "Wi-Fi"`
-- **Run AutoDefender UI**: in the project folder -> optionally set `AUTODEFENDER_UI_PASSWORD` (to require sign-in) -> `python -m streamlit run streamlit_app.py`
+- **Run AutoDefender UI**: in the project folder -> set `AUTODEFENDER_UI_PASSWORD` (without it you only get the demo) -> `python -m streamlit run streamlit_app.py`
 - **Run CLI monitor**: `python main.py --monitor "C:\Program Files\Suricata\log\eve.json" --model <model>`
 - **Load demo data**: Setup page -> "Load demo configuration" (works on both localhost and Streamlit Cloud)
 - **Replay demo log** (optional): `python demo/log_replayer.py demo/example_suricata_log.json --interval 0.5 --loop`
@@ -411,7 +416,7 @@ export WEBHOOK_URL=https://your-webhook-url   # must be https://
 
 ### Suricata Integration (Agentic Features)
 
-When monitoring finds a HIGH or CRITICAL threat, AutoDefender can propose a Suricata drop rule for the attacker's IP (AI-written when Ollama is available, built-in otherwise). Every rule is validated to block exactly one non-whitelisted source IP, written only after approval (CLI prompt or the web console's Action Management page) unless you turn on auto-approval, and backed up before each change.
+When monitoring finds a HIGH or CRITICAL threat, AutoDefender can propose a Suricata drop rule for the attacker's IP (AI-written when Ollama is available, built-in otherwise). Every rule is validated to block exactly one non-whitelisted source IP, written only after approval (CLI prompt or the web console's Action Management page) unless you turn on auto-approval, and backed up before each change. If an alert doesn't show who the attacker is (for example, it matched a server's reply or outgoing traffic), you get a reminder to check it by hand instead of a rule.
 
 ```bash
 export SURICATA_ENABLED=true
@@ -468,7 +473,7 @@ AutoDefender-Capstone/
 
 ## Security & Privacy
 
-- **Optional password**: With no `AUTODEFENDER_UI_PASSWORD`, the web console is open (the public demo). Because anyone can use an open console, the demo turns off file uploads, playbook and IP list edits, deleting or clearing data, webhooks, and custom Ollama endpoints, and every rule change is a dry run. Set one (12+ characters, and not one of the example values from these docs) to require sign-in. There are no user accounts or sign-up pages. The password is compared in constant time; more than 5 wrong attempts in 5 minutes lock that client (this survives restarts). A higher global backoff slows mass guessing without locking the operator out from another address. Behind a reverse proxy every visitor shares the proxy's address, so set `AUTODEFENDER_TRUST_PROXY=1` there to lock out by the `X-Forwarded-For` address instead (only behind a proxy you control, since the header is easy to fake otherwise). Changing the password signs out open sessions
+- **Optional password**: With no `AUTODEFENDER_UI_PASSWORD`, the web console is open (the public demo). Because anyone can use an open console, it only opens the built-in demo log and its own copies of the database, rules, IP lists, and audit log, and the built-in playbooks. It also turns off file uploads, playbook and IP list edits, deleting or clearing data, webhooks, and custom Ollama endpoints, reloading Suricata, and every rule change is a dry run. If a Streamlit secrets file exists but can't be read, the console stays closed. Set one (12+ characters, and not one of the example values from these docs) to require sign-in. There are no user accounts or sign-up pages. The password is compared in constant time; more than 5 wrong attempts in 5 minutes lock that client (this survives restarts). A higher global backoff slows mass guessing without locking the operator out from another address. Behind a reverse proxy every visitor shares the proxy's address, so set `AUTODEFENDER_TRUST_PROXY=1` there to lock out by the `X-Forwarded-For` address instead (only behind a proxy you control, since the header is easy to fake otherwise). Changing the password signs out open sessions
 - **Audit Trail**: Security-relevant actions are recorded in a local, hash-chained, tamper-evident audit log
 - **Local Processing**: Analysis, AI explanations (Ollama), and GeoIP lookups all run locally. Nothing leaves your machine unless you configure a webhook
 - **Safe Rule Writing**: Only single-IP `drop` rules are written. AI-suggested rules must target the threat's own source IP; rules for `any`, loopback, or whitelisted IPs are refused, and SIDs are assigned by AutoDefender

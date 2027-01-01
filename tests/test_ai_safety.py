@@ -156,3 +156,22 @@ def test_unreachable_ollama_falls_back_fast():
         assert explainer.explain_threat(threat, use_ai=True)  # Built-in text
         assert parse_drop_rule(explainer.suggest_suricata_rule(threat))
     assert time.monotonic() - start < 2  # No per-threat connection attempts
+
+
+def test_built_in_text_is_not_cached_as_an_ai_answer(fake_ollama):
+    FakeOllama.reply = "AI text"
+    explainer = AIExplainer(fake_ollama)
+    explainer._down_until = time.monotonic() + 60  # Ollama is down
+    assert explainer.explain_threat(hostile_threat()) != "AI text"
+    explainer._down_until = 0.0  # Back up
+    assert explainer.explain_threat(hostile_threat()) == "AI text"
+    assert explainer.explain_threat(hostile_threat()) == "AI text"
+    assert len(FakeOllama.prompts) == 1  # Real answers are still cached
+
+
+def test_cache_key_includes_the_destination():
+    explainer = AIExplainer.__new__(AIExplainer)
+    base = dict(timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), source_ip="203.0.113.66", dest_port=22,
+                event_type="alert", severity="HIGH", description="SSH scan", raw_event={"alert": {"signature_id": 1}})
+    keys = [explainer._get_cache_key(Threat(dest_ip=ip, **base)) for ip in ("10.0.0.5", "10.0.0.9", "10.0.0.5")]
+    assert keys[0] != keys[1] and keys[0] == keys[2]

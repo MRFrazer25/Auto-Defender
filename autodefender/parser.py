@@ -22,9 +22,9 @@ MAX_EVENT_LENGTH = 1_000_000
 # and it can describe the browsing of people on the monitored network.
 STORED_EVENT_FIELDS = (
     "timestamp", "flow_id", "event_type", "src_ip", "src_port", "dest_ip", "dest_port",
-    "proto", "app_proto", "in_iface",
+    "proto", "app_proto", "in_iface", "direction",
 )
-STORED_ALERT_FIELDS = ("action", "gid", "signature_id", "rev", "signature", "category", "severity")
+STORED_ALERT_FIELDS = ("action", "gid", "signature_id", "rev", "signature", "category", "severity", "source", "target")
 
 
 def minimal_event(event: Dict) -> Dict:
@@ -97,8 +97,8 @@ class SuricataParser:
         extracted = {
             'event_type': event.get('event_type', 'unknown'),
             'timestamp': self._parse_timestamp(event.get('timestamp')),
-            'src_ip': event.get('src_ip'),
-            'dest_ip': event.get('dest_ip'),
+            'src_ip': self._text_or_none(event.get('src_ip')),
+            'dest_ip': self._text_or_none(event.get('dest_ip')),
             'dest_port': event.get('dest_port'),
             'src_port': event.get('src_port'),
             # Suricata eve.json calls this field "proto"
@@ -113,6 +113,11 @@ class SuricataParser:
         
         return extracted
     
+    @staticmethod
+    def _text_or_none(value) -> Optional[str]:
+        """Drop an address that isn't text (a malformed event), so the rest of the event is still used."""
+        return value if isinstance(value, str) else None
+
     def _parse_timestamp(self, timestamp_str: Optional[str]) -> Optional[datetime]:
         """
         Parse Suricata timestamp string to datetime object.
@@ -160,7 +165,8 @@ class SuricataParser:
             return
         
         try:
-            with open(path, 'r', encoding='utf-8') as f:
+            # Like the live monitor, replace invalid bytes instead of giving up on the rest of the file
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
                 for line_num, line in enumerate(f, 1):
                     if not line.strip():
                         continue

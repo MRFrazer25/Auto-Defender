@@ -105,6 +105,9 @@ AUTODEFENDER_BLOCK_HOURS=0
 # Reload Suricata's rules with suricatasc after each change
 SURICATA_AUTO_RELOAD=false
 SURICATA_SOCKET=/var/run/suricata/suricata-command.socket
+
+# Your own public addresses or networks, comma-separated
+AUTODEFENDER_HOME_NET=203.0.113.0/24
 ```
 
 ### Via config.ini (CLI `--config`)
@@ -220,11 +223,12 @@ Set a block duration in **Settings -> Suricata integration** (0 = permanent, the
 ## How It Works
 
 1. **Detection**: the detector raises a HIGH or CRITICAL threat
-2. **Rule proposal**: the AI (or the built-in rule) proposes a drop rule for the source IP
-3. **Validation**: `parse_drop_rule()` and `build_drop_rule()` in `autodefender/suricata_manager.py` accept only the exact single-IP format
-4. **Approval**: CLI prompt, web console button, or auto-approval if enabled
-5. **Write**: `SuricataManager.add_custom_rule()` backs up the file, skips IPs that are already blocked, assigns the SID, appends the rule, and records the block (and its expiry) in `autodefender_blocks.json`
-6. **Reload**: Suricata picks up the change after a reload or restart; the CLI dashboard and web console say when one is needed
+2. **Attacker check**: an alert's source IP is only whoever sent the matching packet. A rule is proposed if the log shows that this address opened the connection (`"direction": "to_server"`, logged by Suricata 7 and later) or if the Suricata rule names the attacker with its `target` keyword. For replies, for traffic going out from your own network, and for logs without a direction (Suricata 6), you get an `ALERT` step that says what to check instead. IPs you blacklisted always get a rule. Private addresses count as your own. **If a computer you protect has a public IP address, list it in `AUTODEFENDER_HOME_NET`** (or `home_net` in `config.ini`). Otherwise AutoDefender can't tell it from a stranger: when it connects out to a malicious server, the alert shows that your computer opened the connection, and a rule to block your own computer is proposed. UDP port scans stay MEDIUM and get no rule, because the source address of a UDP packet is easy to fake and a rule could block someone who sent nothing. Check the address and block it yourself if it is real
+3. **Rule proposal**: the AI (or the built-in rule) proposes a drop rule for the source IP
+4. **Validation**: `parse_drop_rule()` and `build_drop_rule()` in `autodefender/suricata_manager.py` accept only the exact single-IP format
+5. **Approval**: CLI prompt, web console button, or auto-approval if enabled
+6. **Write**: `SuricataManager.add_custom_rule()` backs up the file, renews the time of an IP that is already blocked instead of adding a second rule, assigns the SID, appends the rule, and records the block (and its expiry) in `autodefender_blocks.json`
+7. **Reload**: Suricata picks up the change after a reload or restart; the CLI dashboard and web console say when one is needed. With automatic reload on, an action only becomes `EXECUTED` after Suricata confirms the reload; until then it is `RELOAD_NEEDED`. A small file, `autodefender_reload_pending`, in the rules folder remembers this across restarts
 
 ### Main components
 
@@ -256,7 +260,7 @@ Actions are stored in the `actions` table:
 - `threat_id`: Associated threat ID
 - `action_type`: e.g. `SURICATA_DROP_RULE`
 - `description`: Full rule or action description
-- `status`: `RECOMMENDED`, `PROCESSING` (briefly, while being applied), `EXECUTED`, `REJECTED`, `FAILED`
+- `status`: `RECOMMENDED`, `PROCESSING` (briefly, while being applied), `EXECUTED`, `RELOAD_NEEDED` (the rule is in the file, but the automatic reload failed, so it isn't blocking yet; approve it again or reload the rules), `DRY_RUN` (accepted in dry-run mode, nothing written; approve it again with dry-run off to apply it), `REJECTED`, `FAILED`
 - `timestamp`: When the action was created
 - `executed_at`: When the action was executed
 
@@ -287,6 +291,7 @@ cd "C:\Program Files\Suricata"
 
 - Check `AUTO_APPROVE_SURICATA` is `false` and `SURICATA_ENABLED` is `true`
 - Make sure threats are HIGH or CRITICAL severity
+- Check whether the alert has a "Check who the attacker is" step instead (see [How It Works](#how-it-works)); Suricata 6 doesn't log the direction it needs
 - Check the console output for errors
 
 ### Rules not being written

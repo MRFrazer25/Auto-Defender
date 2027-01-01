@@ -25,6 +25,7 @@ USER autodefender
 ENV AUTODEFENDER_DB_PATH=/data/autodefender.db \
     AUTODEFENDER_AUDIT_DB=/data/audit.db \
     AUTODEFENDER_IP_LISTS=/data/ip_lists.json \
+    AUTODEFENDER_PLAYBOOKS=/data/playbooks.json \
     AUTODEFENDER_UPLOAD_DIR=/data/uploads \
     AUTODEFENDER_DEMO_DB=/data/demo_session.db \
     SURICATA_RULES_DIR=/data/suricata_rules \

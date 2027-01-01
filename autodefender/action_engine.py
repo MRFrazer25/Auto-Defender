@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 BLOCKING_ACTIONS = {'SURICATA_DROP_RULE', 'BLOCK_IP', 'RATE_LIMIT', 'TERMINATE'}
 
 # Actions AutoDefender can't carry out itself; the operator applies them elsewhere
-MANUAL_ACTIONS = {'BLOCK_IP', 'RATE_LIMIT', 'TERMINATE'}
+MANUAL_ACTIONS = {'ALERT', 'BLOCK_IP', 'RATE_LIMIT', 'TERMINATE'}
 
 
 class ActionEngine:
@@ -62,7 +62,7 @@ class ActionEngine:
     def __init__(self, config: Optional[Config] = None):
         """Initialize the action engine."""
         self.config = config or Config.get_default()
-        self.playbook_manager = PlaybookManager()
+        self.playbook_manager = PlaybookManager(self.config.PLAYBOOKS_FILE)
 
     def recommend_actions(self, threat: Threat) -> List[Action]:
         """
@@ -74,7 +74,8 @@ class ActionEngine:
         Returns:
             List of recommended Action objects
         """
-        can_block = normalize_block_ip(threat.source_ip) is not None
+        unclear = self._attacker_unclear(threat)
+        can_block = not unclear and normalize_block_ip(threat.source_ip) is not None
         actions = [
             self._create_action(threat, action_type)
             for action_type in self._get_action_types(threat)
@@ -82,12 +83,19 @@ class ActionEngine:
         ]
 
         playbook_actions = self.playbook_manager.generate_actions(threat)
+        if unclear:
+            playbook_actions = [a for a in playbook_actions if a.action_type not in BLOCKING_ACTIONS]
         if playbook_actions:
             actions.extend(playbook_actions)
             logger.info(f"Matched {len(playbook_actions)} playbook action(s) for threat {threat.id}")
 
         logger.info(f"Generated {len(actions)} action recommendations for threat {threat.id}")
         return actions
+
+    @staticmethod
+    def _attacker_unclear(threat: Threat) -> Optional[str]:
+        """Why the threat's source may not be the attacker (set by the detector), or None."""
+        return (threat.metadata or {}).get('attacker_unclear')
 
     def _get_action_types(self, threat: Threat) -> List[str]:
         """Get recommended action types for a threat."""
@@ -108,7 +116,7 @@ class ActionEngine:
         """Generate description for an action."""
         descriptions = {
             'LOG': f"Log threat from {threat.source_ip or 'unknown source'}",
-            'ALERT': f"Send alert notification for {threat.event_type} threat",
+            'ALERT': f"Alert your team about the {threat.event_type} threat (manual step)",
             'BLOCK_IP': f"Block IP address {threat.source_ip} at your firewall (manual step)",
             'RATE_LIMIT': f"Rate-limit {threat.source_ip} at your firewall or load balancer (manual step)",
             'TERMINATE': f"Terminate open connections from {threat.source_ip} (manual step)",
@@ -116,6 +124,9 @@ class ActionEngine:
         }
 
         base_desc = descriptions.get(action_type, f"Execute {action_type} action")
+        unclear = self._attacker_unclear(threat)
+        if unclear and action_type == 'ALERT':
+            base_desc = f"Check who the attacker is before blocking anyone: {unclear} (manual step)"
 
         if threat.severity in ['HIGH', 'CRITICAL']:
             base_desc += f" (High priority - {threat.severity} severity)"

@@ -23,14 +23,16 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from autodefender import audit
 from autodefender.analyzer import HistoricalAnalyzer
 from autodefender.approval_handler import ApprovalHandler
 from autodefender.config import Config
 from autodefender.database import Database
 from autodefender.exporter import write_export
 from autodefender.filter import ThreatFilter
-from autodefender.ip_manager import IPManager, normalize_ip
+from autodefender.ip_manager import IPListError, IPManager, normalize_ip
 from autodefender.monitor import RealTimeMonitor
+from autodefender.suricata_manager import SuricataManager, unblock_trusted
 from autodefender.ui.dashboard import Dashboard
 
 # Configure logging (can be overridden via --debug flag)
@@ -276,6 +278,10 @@ def analyze_mode(config: Config, file_paths: list,
             analyzer.close()
             sys.exit(1)
     
+    if analyzer.incomplete_files:
+        console.print("[red]Warning:[/red] These files were only partly analyzed, so threats may be missing "
+                      f"(see the log for why): {escape(', '.join(analyzer.incomplete_files))}")
+    
     # Filters, AI explanations, and exports only ever use threats from these paths
     if not all_threats:
         console.print("[yellow]No threats were found in the analyzed paths.[/yellow] "
@@ -380,6 +386,9 @@ def both_mode(config: Config, monitor_path: str, analyze_paths: list,
                         analyzer.analyze_directory(str(path), generate_explanations=True)
                     elif path.is_file():
                         analyzer.analyze_file(str(path), generate_explanations=True)
+                if analyzer.incomplete_files:
+                    console.print("[red]Warning:[/red] These files were only partly analyzed, so threats may be missing: "
+                                  f"{escape(', '.join(analyzer.incomplete_files))}")
                 console.print("[green][OK][/green] Historical analysis complete")
             except Exception as e:
                 console.print(f"[red]Error in background analysis:[/red] {e}")
@@ -448,7 +457,7 @@ Examples:
         '--export',
         type=str,
         metavar='PATH',
-        help='Export filtered threats to file (use .csv or .json extension)'
+        help='Export filtered threats to this file name in the exports folder (.csv or .json)'
     )
     
     parser.add_argument(
@@ -457,7 +466,7 @@ Examples:
         nargs='+',
         metavar='SEVERITY',
         choices=['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'],
-        help='Generate AI explanations for specified severity levels (default: HIGH/CRITICAL)'
+        help='Generate AI explanations for specified severity levels (default: every threat if there are 20 or fewer, otherwise none)'
     )
     
     parser.add_argument(
@@ -542,7 +551,11 @@ Examples:
         logger.debug("Debug logging enabled via --debug flag")
     
     # Load configuration
-    config = Config(args.config) if args.config else Config.get_default()
+    try:
+        config = Config(args.config) if args.config else Config.get_default()
+    except FileNotFoundError as e:
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
+        sys.exit(1)
     if args.db:
         config.db_path = args.db
     
@@ -558,34 +571,52 @@ Examples:
             console.print(f"[red]Error:[/red] Not a valid IP address: {escape(ip_arg)}")
             sys.exit(1)
 
-    if args.whitelist:
-        if ip_manager.add_whitelist(args.whitelist):
-            console.print(f"[green][OK][/green] Added {args.whitelist} to whitelist")
-        else:
-            console.print(f"[yellow][!][/yellow] {args.whitelist} is already whitelisted")
-        sys.exit(0)
+    try:
+        if args.whitelist:
+            if ip_manager.add_whitelist(args.whitelist):
+                console.print(f"[green][OK][/green] Added {args.whitelist} to whitelist")
+            else:
+                console.print(f"[yellow][!][/yellow] {args.whitelist} is already whitelisted")
+            removed, message = unblock_trusted(config, args.whitelist)
+            if removed:
+                audit.record("cli", "ip_unblocked", {
+                    "ip": args.whitelist, "reason": "whitelisted",
+                    "reload_failed": SuricataManager(config).reload_failed(),
+                })
+            if message:
+                console.print(("[green][OK][/green] " if removed else "[yellow][!][/yellow] ") + escape(message))
+            sys.exit(0)
 
-    if args.blacklist:
-        if ip_manager.add_blacklist(args.blacklist):
-            console.print(f"[green][OK][/green] Added {args.blacklist} to blacklist")
-        else:
-            console.print(f"[yellow][!][/yellow] {args.blacklist} is already blacklisted")
-        sys.exit(0)
+        if args.blacklist:
+            if ip_manager.add_blacklist(args.blacklist):
+                console.print(f"[green][OK][/green] Added {args.blacklist} to blacklist")
+            else:
+                console.print(f"[yellow][!][/yellow] {args.blacklist} is already blacklisted")
+            sys.exit(0)
 
-    if args.remove_whitelist:
-        if ip_manager.remove_whitelist(args.remove_whitelist):
-            console.print(f"[green][OK][/green] Removed {args.remove_whitelist} from whitelist")
-        else:
-            console.print(f"[red][X][/red] {args.remove_whitelist} not found in whitelist")
-        sys.exit(0)
+        if args.remove_whitelist:
+            if ip_manager.remove_whitelist(args.remove_whitelist):
+                console.print(f"[green][OK][/green] Removed {args.remove_whitelist} from whitelist")
+            else:
+                console.print(f"[red][X][/red] {args.remove_whitelist} not found in whitelist")
+            sys.exit(0)
 
-    if args.remove_blacklist:
-        if ip_manager.remove_blacklist(args.remove_blacklist):
-            console.print(f"[green][OK][/green] Removed {args.remove_blacklist} from blacklist")
-        else:
-            console.print(f"[red][X][/red] {args.remove_blacklist} not found in blacklist")
-        sys.exit(0)
-    
+        if args.remove_blacklist:
+            if ip_manager.remove_blacklist(args.remove_blacklist):
+                console.print(f"[green][OK][/green] Removed {args.remove_blacklist} from blacklist")
+            else:
+                console.print(f"[red][X][/red] {args.remove_blacklist} not found in blacklist")
+            sys.exit(0)
+    except IPListError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+
+    ip_problem = ip_manager.problem()
+    if ip_problem:
+        console.print(f"[red]Error:[/red] {ip_problem}")
+        if args.list_ips:
+            sys.exit(1)
+
     if args.list_ips:
         whitelist = ip_manager.get_whitelist()
         blacklist = ip_manager.get_blacklist()

@@ -40,6 +40,7 @@ def create_demo_log_file() -> Path:
         {
             "timestamp": "2025-01-15T10:00:00.123456+0000",
             "event_type": "alert",
+            "direction": "to_server",
             "src_ip": "192.168.1.100",
             "dest_ip": "10.0.0.1",
             "dest_port": 22,
@@ -57,6 +58,7 @@ def create_demo_log_file() -> Path:
         {
             "timestamp": "2025-01-15T10:01:00.234567+0000",
             "event_type": "alert",
+            "direction": "to_server",
             "src_ip": "172.16.0.50",
             "dest_ip": "10.0.0.1",
             "dest_port": 445,
@@ -83,6 +85,7 @@ def create_demo_log_file() -> Path:
         {
             "timestamp": "2025-01-15T10:03:00.456789+0000",
             "event_type": "alert",
+            "direction": "to_server",
             "src_ip": "198.51.100.25",
             "dest_ip": "10.0.0.1",
             "dest_port": 1433,

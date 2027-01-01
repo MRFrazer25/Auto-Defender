@@ -1,6 +1,7 @@
 """Historical log file analyzer."""
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import List, Optional
 from autodefender.action_engine import ActionEngine
@@ -40,6 +41,7 @@ class HistoricalAnalyzer:
         self.filter = ThreatFilter()
         
         self.analyzed_files = 0
+        self.incomplete_files: List[str] = []
         self.events_processed = 0
         self.threats_detected = 0
     
@@ -63,30 +65,39 @@ class HistoricalAnalyzer:
             for event in self.parser.parse_file(file_path):
                 self.events_processed += 1
                 
-                # Detect threats
-                threat = self.detector.detect(event)
-                if threat:
-                    threats.append(threat)
-                    self.threats_detected += 1
+                try:
+                    # Detect threats
+                    threat = self.detector.detect(event)
+                    if not threat:
+                        continue
                     
                     # Store in database
                     threat_id = self.database.add_threat(threat)
-                    threat.id = threat_id
-                    
-                    # AI explanation will be generated later based on user selection
-                    # Don't generate here - let user choose which threats to analyze
-                    
-                    # Generate action recommendations
-                    actions = self.action_engine.recommend_actions(threat)
-                    for action in actions:
-                        action.threat_id = threat_id
-                        self.database.add_action(action)
+                except sqlite3.OperationalError:
+                    raise  # Database locked or disk full: the remaining events would fail too
+                except Exception as e:
+                    # A malformed event must not hide the rest of the log
+                    logger.error(f"Skipping an event in {file_path} that could not be analyzed: {e}")
+                    continue
+                threat.id = threat_id
+                threats.append(threat)
+                self.threats_detected += 1
+                
+                # AI explanation will be generated later based on user selection
+                # Don't generate here - let user choose which threats to analyze
+                
+                # Generate action recommendations
+                actions = self.action_engine.recommend_actions(threat)
+                for action in actions:
+                    action.threat_id = threat_id
+                    self.database.add_action(action)
             
             self.analyzed_files += 1
             logger.info(f"Completed analysis of {file_path}: {len(threats)} threats detected")
         
         except Exception as e:
             logger.error(f"Error analyzing file {file_path}: {e}")
+            self.incomplete_files.append(file_path)
         
         return threats
     

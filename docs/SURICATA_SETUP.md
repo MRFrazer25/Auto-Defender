@@ -200,11 +200,11 @@ curl http://example.com/autodefender-test
 
 AutoDefender should show a MEDIUM threat named "Suricata Alert: AutoDefender test alert". Remove `-s ...` when you're done testing.
 
-To test port scan detection, scan a device on your own network that you own (for example `nmap -p 1-1000 192.168.1.50`). Scanning `localhost` won't work, because Suricata watching your network interface doesn't see loopback traffic. Only scan devices you have permission to scan.
+To test port scan detection, scan a device on your own network that you own (for example `nmap -p 1-1000 192.168.1.50`). Scanning `localhost` won't work, because Suricata watching your network interface doesn't see loopback traffic. A scan is rated MEDIUM, or HIGH when Suricata's `flow` records show the source opening TCP connections to 50 or more ports on one host; UDP scans stay MEDIUM because their source address is easy to fake, and so does unclear traffic. A person decides what to do about those. Only scan devices you have permission to scan.
 
 You should see threats being detected in real time in the AutoDefender terminal.
 
-Prefer the web console? Optionally set `AUTODEFENDER_UI_PASSWORD` to require sign-in, run `python -m streamlit run streamlit_app.py`, enter the same `eve.json` path on the Setup page, and click **Start monitoring** on the Dashboard.
+Prefer the web console? Set `AUTODEFENDER_UI_PASSWORD` (without it the console only shows the demo), run `python -m streamlit run streamlit_app.py`, enter the same `eve.json` path on the Setup page, and click **Start monitoring** on the Dashboard.
 
 ---
 

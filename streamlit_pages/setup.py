@@ -3,7 +3,7 @@
 import logging
 import os
 import re
-import shutil
+import sqlite3
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -13,17 +13,21 @@ import streamlit as st
 from autodefender.config import Config
 from autodefender.notifications.webhook import is_valid_webhook_url
 from autodefender.utils.path_utils import sanitize_path
-from streamlit_pages.session_config import DEMO_LOCKED, public_demo, record
+from streamlit_pages.session_config import (
+    DEMO_DB,
+    DEMO_LOCKED,
+    DEMO_LOG,
+    demo_database,
+    public_demo,
+    record,
+    reset_demo_database,
+)
 
 logger = logging.getLogger(__name__)
 
-# Uploads and the demo working copy must sit in an allowed folder so the path checks accept them.
-# Both default to the project folder; the Docker image moves them to the writable /data volume.
+# Uploads must sit in an allowed folder so the path checks accept them.
+# The default is the project folder; the Docker image moves it to the writable /data volume.
 UPLOAD_DIR = Path(os.getenv("AUTODEFENDER_UPLOAD_DIR") or "uploads")
-
-DEMO_LOG = Path("demo/example_suricata_log.json")
-DEMO_DB = Path("demo/demo_config.db")
-DEMO_WORKING_DB = Path(os.getenv("AUTODEFENDER_DEMO_DB") or "demo/generated/demo_session.db")
 
 
 def _save_upload(uploaded_file, allowed_suffixes: set) -> Path:
@@ -73,11 +77,10 @@ def show() -> None:
                 st.error("Demo files are missing from the demo/ folder.")
                 st.stop()
             # Work on a copy so monitoring and approvals never modify the committed demo database
-            DEMO_WORKING_DB.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(DEMO_DB, DEMO_WORKING_DB)
+            reset_demo_database()
 
             st.session_state.log_path = str(DEMO_LOG)
-            st.session_state.db_path = str(DEMO_WORKING_DB)
+            st.session_state.db_path = str(demo_database())
             st.session_state.ollama_endpoint = st.session_state.get("ollama_endpoint") or config.OLLAMA_ENDPOINT
             # Keep whatever model the user already chose (none = built-in explanations)
             st.session_state.ollama_model = st.session_state.get("ollama_model") or config.OLLAMA_MODEL or ""
@@ -88,7 +91,7 @@ def show() -> None:
 
             # Also update widget keys so text inputs display the new values
             st.session_state.log_path_input = str(DEMO_LOG)
-            st.session_state.db_path_input = str(DEMO_WORKING_DB)
+            st.session_state.db_path_input = str(demo_database())
 
             # Clear processed file tracking so demo paths work
             st.session_state.pop("processed_log_files", None)
@@ -98,10 +101,23 @@ def show() -> None:
                 "Open the Dashboard or Threat Analysis to explore it."
             )
             st.rerun()
-        except OSError:
+        except (OSError, sqlite3.Error):
             # Full details go to the server log, not the browser
             logger.exception("Unable to load demo configuration")
             st.error("Unable to load demo configuration. Check the server log for details.")
+
+    demo = public_demo()
+    if demo:
+        st.info(
+            "This console is open, so it only works with the built-in demo log and database. "
+            "Set AUTODEFENDER_UI_PASSWORD to use your own."
+        )
+        for name, path in (("log_path", DEMO_LOG), ("db_path", demo_database())):
+            st.session_state[name] = st.session_state[f"{name}_input"] = str(path)
+
+    # Uploads change the paths after the text boxes were drawn, so update the boxes on the next run
+    for widget_key, path in st.session_state.pop("uploaded_paths", {}).items():
+        st.session_state[widget_key] = path
 
     notice = st.session_state.pop("setup_notice", None)
     if notice:
@@ -135,6 +151,7 @@ def show() -> None:
             height=80,
             placeholder="Example: C:\\Program Files\\Suricata\\log\\eve.json\nFor multiple sources, enter one path per line",
             key="log_path_input",
+            disabled=demo,
         )
         # Sync widget value with session state
         if log_path:
@@ -146,7 +163,7 @@ def show() -> None:
             help="Opens your system's file picker to select log file(s).",
             key="upload_log",
             accept_multiple_files=True,
-            disabled=public_demo(),
+            disabled=demo,
             label_visibility="collapsed",
         )
         if uploaded_log:
@@ -160,7 +177,7 @@ def show() -> None:
             
             for uploaded_file in files_to_process:
                 # Check if we've already processed this file
-                file_id = f"{uploaded_file.name}_{uploaded_file.size}"
+                file_id = uploaded_file.file_id
                 if file_id not in st.session_state[processed_key]:
                     # Save uploaded files and use their paths
                     try:
@@ -177,7 +194,8 @@ def show() -> None:
                 existing_paths = [p.strip() for p in existing_paths if p.strip()]
                 all_paths = existing_paths + new_files
                 st.session_state.log_path = "\n".join(all_paths)
-                st.success("File(s) saved. Path(s) updated above.")
+                st.session_state.uploaded_paths = {"log_path_input": st.session_state.log_path}
+                st.session_state.setup_notice = "File(s) saved. Path(s) updated below."
                 st.rerun()
     
     # Database path section with native file picker
@@ -191,6 +209,7 @@ def show() -> None:
             "AutoDefender database path",
             placeholder="Example: autodefender.db",
             key="db_path_input",
+            disabled=demo,
         )
         # Sync widget value with session state
         if db_path:
@@ -201,7 +220,7 @@ def show() -> None:
             type=["db", "sqlite", "sqlite3"],
             help="Opens your system's file picker to select database file.",
             key="upload_db",
-            disabled=public_demo(),
+            disabled=demo,
             label_visibility="collapsed",
         )
         if uploaded_db:
@@ -211,7 +230,7 @@ def show() -> None:
                 st.session_state[processed_key] = None
             
             # Check if we've already processed this file
-            file_id = f"{uploaded_db.name}_{uploaded_db.size}"
+            file_id = uploaded_db.file_id
             if st.session_state[processed_key] != file_id:
                 # Save uploaded file and use its path
                 try:
@@ -221,16 +240,16 @@ def show() -> None:
                     st.stop()
                 st.session_state.db_path = str(abs_path)
                 st.session_state[processed_key] = file_id
-                st.success("File saved. Path updated above.")
+                st.session_state.uploaded_paths = {"db_path_input": st.session_state.db_path}
+                st.session_state.setup_notice = "File saved. Path updated below."
                 st.rerun()
 
-    demo = public_demo()
     with st.form("setup_form"):
 
         st.subheader("AI service")
         ollama_endpoint = st.text_input(
             "Ollama endpoint URL",
-            value=st.session_state.get("ollama_endpoint", default_ollama_endpoint),
+            value="" if demo else st.session_state.get("ollama_endpoint", default_ollama_endpoint),
             placeholder="Example: http://127.0.0.1:11434",
             disabled=demo,
             help=DEMO_LOCKED if demo else None,
@@ -242,7 +261,8 @@ def show() -> None:
         )
         webhook_url = st.text_input(
             "Notification webhook URL (optional)",
-            value=st.session_state.get("webhook_url", config.WEBHOOK_URL),
+            # Even a masked, disabled field sends its value to the browser
+            value="" if demo else st.session_state.get("webhook_url", config.WEBHOOK_URL),
             placeholder="Example: https://hooks.slack.com/services/...",
             help="If provided, approved actions can trigger this webhook (Slack, Teams, etc.). "
                  "Webhook URLs work like passwords, so the field is masked.",
@@ -259,6 +279,7 @@ def show() -> None:
             "Rules directory",
             value=st.session_state.get("suricata_rules_dir", default_rules_dir),
             placeholder="Example: ./suricata_rules",
+            disabled=demo,
         )
         dry_run = st.checkbox(
             "Run in dry-run mode (recommended for testing)",
@@ -273,7 +294,8 @@ def show() -> None:
         db_path = st.session_state.get("db_path", default_db_path)
         
         if demo:
-            # The open demo can't point the server at other hosts
+            # The open demo can't point the server at other hosts or files
+            log_path, db_path, rules_dir = str(DEMO_LOG), str(demo_database()), config.SURICATA_RULES_DIR
             ollama_endpoint = config.OLLAMA_ENDPOINT
             webhook_url = ""
 

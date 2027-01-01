@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import List
@@ -17,12 +18,27 @@ logger = logging.getLogger(__name__)
 # Step types a playbook may produce; anything else in the file is skipped
 ALLOWED_STEP_TYPES = {"SURICATA_DROP_RULE", "LOG", "WEBHOOK_NOTIFY"}
 
+# Where edited playbooks are stored when set (the Docker image points this at /data)
+PLAYBOOKS_ENV = "AUTODEFENDER_PLAYBOOKS"
+SHIPPED_PLAYBOOKS = Path("playbooks/playbooks.json")
+
+
+def playbook_save_path() -> Path:
+    """The file the Playbook Editor writes."""
+    return Path(os.getenv(PLAYBOOKS_ENV) or SHIPPED_PLAYBOOKS)
+
+
+def playbook_load_path() -> Path:
+    """The saved playbooks, or the ones shipped with AutoDefender until something is saved."""
+    saved = playbook_save_path()
+    return saved if saved.exists() else SHIPPED_PLAYBOOKS
+
 
 class PlaybookManager:
     """Load playbooks and generate suggested actions."""
 
     def __init__(self, playbook_path: str | None = None):
-        default_path = Path("playbooks/playbooks.json")
+        default_path = playbook_load_path()
         if playbook_path:
             try:
                 default_path = Path(sanitize_path(playbook_path))
@@ -53,9 +69,9 @@ class PlaybookManager:
         return matches
 
     def _matches(self, playbook: dict, threat: Threat) -> bool:
-        conditions = playbook.get("conditions", {})
-        severities = conditions.get("severity", [])
-        keywords = [kw.lower() for kw in conditions.get("keywords", [])]
+        conditions = playbook.get("conditions") or {}
+        severities = conditions.get("severity") or []
+        keywords = [kw.lower() for kw in conditions.get("keywords") or []]
         if severities and threat.severity not in severities:
             return False
         if keywords:

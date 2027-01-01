@@ -1,6 +1,6 @@
 """Configuration from env vars and INI files.
 
-Loads settings from environment variables (preferred) or config.ini.
+Loads settings from environment variables. A config.ini passed with --config overrides them.
 Sensitive data should use env vars, not be hardcoded.
 """
 
@@ -42,6 +42,12 @@ class Config:
     # Reload Suricata's rules with suricatasc after every change (needs the unix socket enabled)
     SURICATA_AUTO_RELOAD = os.getenv("SURICATA_AUTO_RELOAD", "false").lower() == "true"
     SURICATA_SOCKET = os.getenv("SURICATA_SOCKET", "")
+    # Your own public addresses or networks, comma-separated, so AutoDefender never proposes to block
+    # them for outgoing traffic. Private ranges are always treated as yours.
+    HOME_NET = os.getenv("AUTODEFENDER_HOME_NET", "")
+    
+    # Playbooks to match threats against (empty = the saved ones, or the built-in ones until something is saved)
+    PLAYBOOKS_FILE = ""
     
     # UI settings
     REFRESH_RATE = 1.0  # Seconds between UI updates
@@ -62,8 +68,12 @@ class Config:
         self.BLOCK_DURATION_HOURS = self.BLOCK_DURATION_HOURS
         self.SURICATA_AUTO_RELOAD = self.SURICATA_AUTO_RELOAD
         self.SURICATA_SOCKET = self.SURICATA_SOCKET
+        self.HOME_NET = self.HOME_NET
         
-        if config_file and os.path.exists(config_file):
+        if config_file:
+            if not os.path.isfile(config_file):
+                # Carrying on without it could drop a safety setting such as dry_run
+                raise FileNotFoundError(f"Config file not found: {config_file}")
             self.load_from_file(config_file)
     
     def load_from_file(self, config_file: str):
@@ -95,6 +105,7 @@ class Config:
             self.BLOCK_DURATION_HOURS = config['suricata'].getfloat('block_hours', self.BLOCK_DURATION_HOURS)
             self.SURICATA_AUTO_RELOAD = config['suricata'].getboolean('auto_reload', self.SURICATA_AUTO_RELOAD)
             self.SURICATA_SOCKET = config['suricata'].get('socket', self.SURICATA_SOCKET)
+            self.HOME_NET = config['suricata'].get('home_net', self.HOME_NET)
     
     @staticmethod
     def get_default() -> 'Config':

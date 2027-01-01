@@ -4,8 +4,15 @@ import pandas as pd
 import streamlit as st
 
 from autodefender.database import Database
-from autodefender.ip_manager import IPManager, normalize_ip
-from streamlit_pages.session_config import DEMO_LOCKED, config_from_session, public_demo, record
+from autodefender.ip_manager import IPListError, normalize_ip
+from autodefender.suricata_manager import SuricataManager, unblock_trusted
+from streamlit_pages.session_config import (
+    DEMO_LOCKED,
+    config_from_session,
+    public_demo,
+    record,
+    session_ip_manager,
+)
 
 
 def is_valid_ip(ip: str) -> bool:
@@ -13,21 +20,55 @@ def is_valid_ip(ip: str) -> bool:
     return normalize_ip(ip) is not None
 
 
+def _remember_choice(ip: str) -> None:
+    st.session_state.ip_choice = ip
+
+
+def _unblock_whitelisted(ips: list, config) -> list:
+    """Remove the drop rules for whitelisted IPs. Returns messages to show after the rerun."""
+    notice = []
+    for ip in ips:
+        removed, message = unblock_trusted(config, ip)
+        if removed:
+            record("ip_unblocked", {
+                "ip": ip, "reason": "whitelisted", "reload_failed": SuricataManager(config).reload_failed(),
+            })
+            st.session_state.rules_changed = True
+        if message:
+            notice.append(("success" if removed else "warning", message))
+    return notice
+
+
 def show() -> None:
     """Render the IP management page."""
+    try:
+        _show_lists()
+    except IPListError as exc:
+        # The list file couldn't be read or saved, so the change was not made
+        st.error(str(exc))
+
+
+def _show_lists() -> None:
     st.markdown('<div class="main-header">IP Address Management</div>', unsafe_allow_html=True)
     st.write(
         "Manage trusted and blocked IP addresses. Whitelisted IPs are ignored by the "
         "detector. Blacklisted IPs generate high-priority alerts."
     )
 
+    for kind, message in st.session_state.pop("ip_import_notice", []):
+        {"warning": st.warning, "error": st.error}.get(kind, st.success)(message)
+
     demo = public_demo()
     if demo:
         st.info("The IP lists are read-only in the public demo. " + DEMO_LOCKED)
 
-    ip_manager = IPManager()
+    ip_manager = session_ip_manager()
+    problem = ip_manager.problem()
+    if problem:
+        st.error(problem)
     try:
-        db = Database(config_from_session().db_path)
+        config = config_from_session()
+        db = Database(config.db_path)
     except ValueError as exc:
         st.error(f"Invalid path in current settings: {exc}")
         return
@@ -55,7 +96,9 @@ def show() -> None:
                     st.error("The IP address format is invalid.")
                 elif ip_manager.add_whitelist(new_ip):
                     record("whitelist_added", {"ip": new_ip})
-                    st.success(f"Added {new_ip} to the whitelist.")
+                    st.session_state.ip_import_notice = [
+                        ("success", f"Added {new_ip} to the whitelist."), *_unblock_whitelisted([new_ip], config)
+                    ]
                     st.rerun()
                 else:
                     st.warning(f"{new_ip} is already whitelisted.")
@@ -134,22 +177,29 @@ def show() -> None:
                 valid = [ip for ip in ip_list if is_valid_ip(ip)]
                 invalid = [ip for ip in ip_list if not is_valid_ip(ip)]
 
-                if invalid:
-                    st.warning(
-                        f"Skipped {len(invalid)} invalid IP address(es)."
-                    )
-
                 added = 0
-                for ip in valid:
-                    if destination == "Whitelist":
-                        if ip_manager.add_whitelist(ip):
-                            added += 1
-                    else:
-                        if ip_manager.add_blacklist(ip):
-                            added += 1
+                failure = None
+                try:
+                    for ip in valid:
+                        if destination == "Whitelist":
+                            if ip_manager.add_whitelist(ip):
+                                added += 1
+                        else:
+                            if ip_manager.add_blacklist(ip):
+                                added += 1
+                except IPListError as exc:
+                    failure = str(exc)  # Addresses saved before this stay, so they are still recorded
 
                 record("ip_list_imported", {"list": destination.lower(), "added": added})
-                st.success(f"Imported {added} IP addresses into the {destination.lower()}.")
+                # Shown after the rerun, which clears anything written here
+                notice = [("success", f"Imported {added} IP addresses into the {destination.lower()}.")]
+                if invalid:
+                    notice.append(("warning", f"Skipped {len(invalid)} invalid IP address(es)."))
+                if failure:
+                    notice.append(("error", f"The import stopped early: {failure}"))
+                if destination == "Whitelist":
+                    notice += _unblock_whitelisted([ip for ip in valid if ip_manager.is_whitelisted(ip)], config)
+                st.session_state.ip_import_notice = notice
                 st.rerun()
 
     with bulk_col2:
@@ -233,19 +283,28 @@ def show() -> None:
 
         with quick_col2:
             col_whitelist, col_blacklist = st.columns(2)
+            # The list is rebuilt on every click and new threats can reorder it, which resets the
+            # selection, so each button remembers the IP that was selected when it was drawn
             if not is_valid_ip(selected_ip):
                 st.caption("This source is not a valid IP address and can't be listed.")
                 selected_ip = None
             with col_whitelist:
-                if selected_ip and st.button("Add to whitelist", use_container_width=True, disabled=demo):
+                if selected_ip and st.button("Add to whitelist", use_container_width=True, disabled=demo,
+                                             on_click=_remember_choice, args=(selected_ip,)):
+                    selected_ip = st.session_state.ip_choice
                     if ip_manager.add_whitelist(selected_ip):
                         record("whitelist_added", {"ip": selected_ip})
-                        st.success(f"Added {selected_ip} to the whitelist.")
+                        st.session_state.ip_import_notice = [
+                            ("success", f"Added {selected_ip} to the whitelist."),
+                            *_unblock_whitelisted([selected_ip], config),
+                        ]
                         st.rerun()
                     else:
                         st.warning("Already on the whitelist.")
             with col_blacklist:
-                if selected_ip and st.button("Add to blacklist", use_container_width=True, disabled=demo):
+                if selected_ip and st.button("Add to blacklist", use_container_width=True, disabled=demo,
+                                             on_click=_remember_choice, args=(selected_ip,)):
+                    selected_ip = st.session_state.ip_choice
                     if ip_manager.add_blacklist(selected_ip):
                         record("blacklist_added", {"ip": selected_ip})
                         st.success(f"Added {selected_ip} to the blacklist.")

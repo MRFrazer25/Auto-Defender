@@ -48,4 +48,5 @@ jobs:
         run: bandit -q -r . -x ./.venv,./venv,./tests --severity-level medium
 
       - name: Known-vulnerable dependencies (pip-audit)
-        run: pip-audit -r requirements.txt
+        # Pillow's ImageMath flaw: Streamlit installs Pillow, nothing here uses ImageMath, and there is no fixed release yet
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
