@@ -241,7 +241,7 @@ Set a block duration in **Settings -> Suricata integration** (0 = permanent, the
 ### Rule File Structure
 
 - **Location**: `./suricata_rules/autodefender_custom.rules` (configurable)
-- **SIDs**: assigned by AutoDefender starting at 9000001 (the AI's suggested SID is ignored)
+- **SIDs**: assigned by AutoDefender from 9000001 to 9999999 (the AI's suggested SID is ignored)
 - **Format**: `drop ip <ip> any -> any any (msg:"..."; sid:N; rev:1;)`
 - **Block records**: `autodefender_blocks.json` in the same folder (when each rule was added and when it expires)
 - **Backups**: timestamped copies; the 10 most recent are kept

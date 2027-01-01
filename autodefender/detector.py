@@ -21,6 +21,7 @@ from autodefender.config import Config
 from autodefender.ip_manager import normalize_ip
 from autodefender.models import Threat
 from autodefender.parser import minimal_event, to_utc
+from autodefender.utils.display import plain
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class ThreatDetector:
 
     # Limits on per-IP tracking state
     MAX_TRACKED_IPS = 10000
+    MIN_TRIM_SIZE = 16  # Connections kept per source before old ones are looked for
     MAX_SCAN_TARGETS = 100  # Hosts tracked per source, most recent first
     ACTIVITY_TTL = timedelta(minutes=10)
 
@@ -90,7 +92,7 @@ class ThreatDetector:
         self.scan_window = timedelta(seconds=self.config.PORT_SCAN_WINDOW_SECONDS)
         self.cooldown = timedelta(seconds=self.config.ALERT_COOLDOWN_SECONDS)
         # Per source IP: {'ports': {port: last_seen}, 'targets': {dest_ip: {port: last_seen}},
-        #                 'connections': {flow_id: last_seen}, 'last_seen': time}
+        #                 'connections': {flow_id: last_seen}, 'trim_at': size, 'last_seen': time}
         self.ip_activity: Dict[str, dict] = {}
         # (source IP, detection kind) -> time of the last threat raised
         self._last_alerted: Dict[tuple, datetime] = {}
@@ -231,7 +233,8 @@ class ThreatDetector:
         """Record a connection from src_ip for scan and rate detection."""
         if src_ip not in self.ip_activity:
             self._prune_activity(now)
-            self.ip_activity[src_ip] = {'ports': {}, 'targets': {}, 'connections': {}, 'last_seen': now}
+            self.ip_activity[src_ip] = {'ports': {}, 'targets': {}, 'connections': {},
+                                        'trim_at': self.MIN_TRIM_SIZE, 'last_seen': now}
         activity = self.ip_activity[src_ip]
         activity['last_seen'] = max(activity['last_seen'], now)
         if dest_port is not None:
@@ -241,8 +244,11 @@ class ThreatDetector:
         flow_id = flow_id if isinstance(flow_id, (int, str)) else object()
         activity['connections'][flow_id] = max(now, activity['connections'].get(flow_id, now))
         # Forget what is too old, but keep newer entries: logs can be read out of order,
-        # and one late event must not erase what came before it
-        activity['connections'] = self._not_older(activity['connections'], now - self.RATE_WINDOW)
+        # and one late event must not erase what came before it. Only done each time the table
+        # has doubled, because checking every entry for every event can't keep up with a flood.
+        if len(activity['connections']) > activity['trim_at']:
+            activity['connections'] = self._not_older(activity['connections'], now - self.RATE_WINDOW)
+            activity['trim_at'] = max(self.MIN_TRIM_SIZE, 2 * len(activity['connections']))
 
     @staticmethod
     def _seen(entries: Dict, key, now: datetime, window: timedelta):
@@ -288,12 +294,15 @@ class ThreatDetector:
             for ip in oldest[: len(oldest) // 2]:
                 del self.ip_activity[ip]
 
+    def _fired_recently(self, key: tuple, now: datetime) -> bool:
+        last = self._last_alerted.get(key)
+        return last is not None and abs(now - last) < self.cooldown
+
     def _in_cooldown(self, key: tuple, now: datetime) -> bool:
         """Return True if this detection fired recently; otherwise record it."""
-        last = self._last_alerted.get(key)
-        if last is not None and abs(now - last) < self.cooldown:
+        if self._fired_recently(key, now):
             return True
-        if last is None and len(self._last_alerted) >= self.MAX_TRACKED_IPS:
+        if key not in self._last_alerted and len(self._last_alerted) >= self.MAX_TRACKED_IPS:
             # Alerts from spoofed sources must not grow this without bound
             self._last_alerted = {
                 k: when for k, when in self._last_alerted.items() if abs(now - when) < self.cooldown
@@ -314,7 +323,7 @@ class ThreatDetector:
             dest_port=dest_port if dest_port is not None else self._port(event.get('dest_port')),
             event_type=event_type,
             severity=severity,
-            description=description,
+            description=plain(description),  # It is also logged to the terminal
             raw_event=minimal_event(event.get('raw_event', event))
         )
 
@@ -407,7 +416,11 @@ class ThreatDetector:
     def _detect_unusual_traffic(self, event: Dict, src_ip: str, dest_port: Optional[int],
                                 now: datetime) -> Optional[Threat]:
         """Detect a burst of connections from one source."""
-        connections = self._around(self.ip_activity[src_ip]['connections'], now, self.RATE_WINDOW)
+        connections = self.ip_activity[src_ip]['connections']
+        # Counting is slow during a flood, so skip it when its result can't matter
+        if len(connections) < self.RATE_THRESHOLD or self._fired_recently((src_ip, 'unusual_traffic'), now):
+            return None
+        connections = self._around(connections, now, self.RATE_WINDOW)
         if len(connections) < self.RATE_THRESHOLD:
             return None
         if self._in_cooldown((src_ip, 'unusual_traffic'), now):

@@ -32,9 +32,16 @@ logger = logging.getLogger(__name__)
 
 # The only rule shape AutoDefender writes: drop all traffic from one source IP.
 DROP_RULE_PATTERN = re.compile(
-    r'^drop ip (?P<src>\S+) any -> any any '
+    r'^drop ip (?P<src>[0-9A-Fa-f:.]+) any -> any any '
     r'\(msg:"(?P<msg>[^"\\;\r\n]{1,200})"; sid:\d+; rev:\d+;\)$'
 )
+
+# The SID option itself, once quoted text is removed: an alert's text can contain "sid:5" too
+SID_PATTERN = re.compile(r'[(;]\s*sid\s*:\s*(\d+)')
+# SIDs AutoDefender assigns
+FIRST_SID, LAST_SID = 9000001, 9999999
+# Suricata refuses to load a rule with a higher SID
+SURICATA_MAX_SID = 2**32 - 2
 
 MSG_MAX_LENGTH = 150
 # How long a rules writer waits for another one to finish
@@ -43,7 +50,7 @@ LOCK_TIMEOUT_SECONDS = 120
 
 def sanitize_rule_msg(text: str) -> str:
     """Make free text safe for a Suricata msg field (one line, no quotes or separators)."""
-    cleaned = re.sub(r'[\x00-\x1f\x7f"\\;]', " ", text or "")
+    cleaned = re.sub(r'[\x00-\x1f\x7f-\x9f"\\;]', " ", text or "")
     cleaned = " ".join(cleaned.split())
     return cleaned[:MSG_MAX_LENGTH] or "AutoDefender block"
 
@@ -51,7 +58,8 @@ def sanitize_rule_msg(text: str) -> str:
 def normalize_block_ip(ip: Optional[str]) -> Optional[str]:
     """Return the canonical form of an IP that is safe to block, or None.
 
-    Rejects anything that is not a single address, plus addresses whose
+    Rejects anything that is not a single address (an IPv6 zone such as
+    fe80::1%eth0 is free text after the %), plus addresses whose
     blocking would cut off this host or everything (loopback, unspecified,
     multicast).
     """
@@ -61,12 +69,12 @@ def normalize_block_ip(ip: Optional[str]) -> Optional[str]:
         addr = ipaddress.ip_address(str(ip).strip())
     except ValueError:
         return None
-    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+    if '%' in str(addr) or addr.is_loopback or addr.is_unspecified or addr.is_multicast:
         return None
     return str(addr)
 
 
-def build_drop_rule(ip: str, msg: str, sid: int = 9000001) -> str:
+def build_drop_rule(ip: str, msg: str, sid: int = FIRST_SID) -> str:
     """Build a single-line drop rule for one source IP."""
     safe_ip = normalize_block_ip(ip)
     if not safe_ip:
@@ -117,11 +125,11 @@ class SuricataManager:
         self.rules_dir = Path(getattr(self.config, 'SURICATA_RULES_DIR', './suricata_rules'))
         self.custom_rules_file = self.rules_dir / "autodefender_custom.rules"
         
+        # Counter for rule SIDs
+        self.next_sid = FIRST_SID
+        
         # Create rules directory if it doesn't exist
         self._initialize_rules_directory()
-        
-        # Counter for rule SIDs
-        self.next_sid = 9000001
         
         # Health monitoring
         self._last_health_check: Optional[datetime] = None
@@ -150,13 +158,10 @@ class SuricataManager:
         try:
             if self.custom_rules_file.exists():
                 with open(self.custom_rules_file, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                    # Find all SIDs in existing rules
-                    sids = re.findall(r'sid:(\d+)', content)
-                    if sids:
-                        max_sid = max(int(sid) for sid in sids)
-                        if max_sid >= self.next_sid:
-                            self.next_sid = max_sid + 1
+                    for line in f:
+                        for sid in SID_PATTERN.findall(re.sub(r'"(?:\\.|[^"\\])*"', '""', line)):
+                            if self.next_sid <= int(sid) <= LAST_SID:
+                                self.next_sid = int(sid) + 1
         except Exception as e:
             logger.warning(f"Could not load existing SIDs: {e}")
 
@@ -283,13 +288,18 @@ class SuricataManager:
                 # Re-read the file under the lock so another process's SID is never reused
                 self._load_existing_sids()
                 # One rule per IP: approving the same block again only renews its time
-                existing = self.find_block(ip)
+                # (but a rule Suricata can't load blocks nothing, so that one doesn't count)
+                existing = next((b for b in self.list_blocks()
+                                 if b["ip"] == ip and b["sid"] <= SURICATA_MAX_SID), None)
                 if existing:
                     logger.info(f"{ip} is already blocked (sid {existing['sid']})")
                     return self._renew_block(existing)
 
                 # Rebuild the rule ourselves so the SID is unique and the text is canonical
                 sid = self.next_sid
+                if sid > LAST_SID:
+                    logger.error(f"Refusing to block {ip}: SID {LAST_SID} is in use, so there is no free SID after it")
+                    return False
                 final_rule = build_drop_rule(ip, msg, sid)
 
                 # Check dry-run mode

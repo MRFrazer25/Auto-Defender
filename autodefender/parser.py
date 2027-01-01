@@ -4,6 +4,7 @@ Parses JSON log files and extracts IPs, ports, protocols, and alerts.
 Handles malformed JSON gracefully.
 """
 
+import codecs
 import json
 import logging
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Longest log line we will parse; real eve.json events are far smaller
 MAX_EVENT_LENGTH = 1_000_000
+# Real timestamps have 31 characters, and dateutil is very slow on long text
+MAX_TIMESTAMP_LENGTH = 64
 
 
 # Event fields kept with each stored threat. Everything else (HTTP URLs and user
@@ -143,10 +146,14 @@ class SuricataParser:
                 logger.warning(f"Could not convert timestamp to string: {timestamp_str}")
                 return None
         
+        if len(timestamp_str) > MAX_TIMESTAMP_LENGTH:
+            logger.warning(f"Ignoring an oversized timestamp ({len(timestamp_str)} characters)")
+            return None
+        
         try:
             return to_utc(date_parser.parse(timestamp_str))
         except (ValueError, TypeError, OverflowError) as e:
-            logger.warning(f"Failed to parse timestamp {timestamp_str}: {e}")
+            logger.warning(f"Failed to parse timestamp {timestamp_str!r}: {type(e).__name__}")
             return None
     
     def parse_file(self, file_path: str) -> Iterator[Dict]:
@@ -158,15 +165,21 @@ class SuricataParser:
             
         Yields:
             Extracted event dictionaries
+        
+        Lines and files that can't be read are counted in error_count.
         """
         path = Path(file_path)
         if not path.exists():
+            self.error_count += 1
             logger.error(f"Log file not found: {file_path}")
             return
         
         try:
+            # Windows PowerShell's > writes UTF-16, and some editors add a byte order mark to UTF-8
+            with open(path, 'rb') as f:
+                utf16 = f.read(2) in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
             # Like the live monitor, replace invalid bytes instead of giving up on the rest of the file
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            with open(path, 'r', encoding='utf-16' if utf16 else 'utf-8-sig', errors='replace') as f:
                 for line_num, line in enumerate(f, 1):
                     if not line.strip():
                         continue
@@ -177,10 +190,12 @@ class SuricataParser:
                             extracted = self.extract_event_data(event)
                             yield extracted
                         except Exception as e:
+                            self.error_count += 1
                             logger.error(f"Error extracting data from event at line {line_num}: {e}")
                             continue
         
         except Exception as e:
+            self.error_count += 1
             logger.error(f"Error reading file {file_path}: {e}")
     
     

@@ -64,8 +64,12 @@ class PlaybookManager:
         """Return Action objects for matching playbooks."""
         matches = []
         for playbook in self.playbooks:
-            if self._matches(playbook, threat):
-                matches.extend(self._actions_from_playbook(playbook, threat))
+            try:
+                if self._matches(playbook, threat):
+                    matches.extend(self._actions_from_playbook(playbook, threat))
+            except (AttributeError, TypeError) as exc:
+                # A mistake in a hand-edited file must not cost the threat its other actions
+                logger.warning(f"Skipping a malformed playbook in {self.playbook_file}: {exc}")
         return matches
 
     def _matches(self, playbook: dict, threat: Threat) -> bool:
