@@ -59,8 +59,8 @@ To watch a real Suricata on a Linux host, remove the `replayer` service and moun
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/MRFrazer25/AutoDefender-Capstone.git
-cd AutoDefender-Capstone
+git clone https://github.com/MRFrazer25/Auto-Defender.git
+cd Auto-Defender
 ```
 
 2. Install dependencies:
@@ -106,8 +106,8 @@ The demo database (`demo/demo_config.db`) is pre-populated and included in the r
 
 4. **Clone AutoDefender and install Python requirements**
    ```bash
-   git clone https://github.com/MRFrazer25/AutoDefender-Capstone.git
-   cd AutoDefender-Capstone
+   git clone https://github.com/MRFrazer25/Auto-Defender.git
+   cd Auto-Defender
    pip install -r requirements.txt
    ```
 
@@ -432,7 +432,7 @@ See [docs/AGENTIC_GUIDE.md](docs/AGENTIC_GUIDE.md) for the approval workflow, co
 ## Project Structure
 
 ```
-AutoDefender-Capstone/
+Auto-Defender/
 |-- main.py                     # CLI entry point
 |-- streamlit_app.py            # Web console entry point (sign-in and navigation)
 |-- streamlit_pages/            # Web console pages (Dashboard, Incidents, Settings, ...)

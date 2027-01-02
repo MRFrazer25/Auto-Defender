@@ -131,7 +131,7 @@ The file should exist and the `LastWriteTime` (or modification time) should be r
 
 **Windows PowerShell:**
 ```powershell
-cd "C:\Users\<your-username>\AutoDefender-Capstone"
+cd "C:\Users\<your-username>\Auto-Defender"
 
 $env:SURICATA_ENABLED = "true"
 $env:SURICATA_DRY_RUN = "true"  # Safe testing - won't write real rules
@@ -141,7 +141,7 @@ $env:OLLAMA_MODEL = "<model>"  # Optional: any model you pulled
 
 **Linux/Mac:**
 ```bash
-cd ~/AutoDefender-Capstone
+cd ~/Auto-Defender
 
 export SURICATA_ENABLED=true
 export SURICATA_DRY_RUN=true
